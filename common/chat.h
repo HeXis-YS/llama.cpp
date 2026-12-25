@@ -440,8 +440,8 @@ std::string common_chat_format_example(const struct common_chat_templates *     
                                        const std::map<std::string, std::string> & chat_template_kwargs);
 
 const char *    common_chat_format_name(common_chat_format format);
-common_chat_msg common_chat_parse(const common_chat_input & input, bool is_partial, const common_chat_parser_params & params);
-common_chat_msg common_chat_peg_parse(const common_peg_arena & src_parser, const common_chat_input & input, bool is_partial, const common_chat_parser_params & params);
+common_chat_msg common_chat_parse(const common_chat_input & input, bool is_partial, const common_chat_parser_params & params, int32_t * n_reasoning_tokens = nullptr);
+common_chat_msg common_chat_peg_parse(const common_peg_arena & src_parser, const common_chat_input & input, bool is_partial, const common_chat_parser_params & params, int32_t * n_reasoning_tokens = nullptr);
 
 struct common_chat_session_params {
     bool echo  = false; // include the assistant prefill in the output when continuing a message
@@ -467,6 +467,7 @@ class common_chat_session {
     const common_chat_msg &  msg()      const { return result; }
     const common_peg_arena & parser()   const { return parser_params.parser; }
     const std::string &      media_marker() const { return media_marker_text; }
+    int32_t                  n_reasoning_tokens() const { return reasoning_tokens; }
 
     const std::string &              grammar()            const { return grammar_text; }
     const std::string &              generation_prompt()  const { return generation_prompt_text; }
@@ -500,6 +501,7 @@ class common_chat_session {
     common_chat_msg_delimiters delimiters;
     common_chat_input          input;
     common_chat_msg            result;
+    int32_t                    reasoning_tokens = 0;
     bool                       templated = false;
     bool                       finished  = false;
 };

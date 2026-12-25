@@ -9,6 +9,7 @@
 #include "../src/unicode.h"
 #include "../tools/server/server-chat.h"
 #include "chat-auto-parser.h"
+#include "chat-peg-parser.h"
 #include "chat.h"
 #include "json-schema-to-grammar.h"
 #include "json-schema.h"
@@ -10058,6 +10059,98 @@ static void test_qwen4_chat_session() {
     }
 }
 
+static void test_reasoning_token_count() {
+    LOG_DBG("%s\n", __func__);
+
+    // Generated prompt tokens are excluded even when the reasoning node starts before the generated offset.
+    {
+        auto parser = build_chat_peg_parser([](common_chat_peg_builder & p) {
+            return p.reasoning(p.literal("PROMPT") + p.until("</think>")) +
+                   p.literal("</think>") +
+                   p.content(p.rest()) +
+                   p.end();
+        });
+
+        common_chat_parser_params params;
+        params.parser            = parser;
+        params.generation_prompt = fake_input({{ 90, "PRO" }, { 91, "MPT" }});
+
+        common_chat_input input;
+        input.append("alpha", 1);
+        input.append(" beta", 2);
+        input.append("</think>", 3);
+        input.append("gamma", 4);
+
+        int32_t n_reasoning_tokens = -1;
+        const auto msg = common_chat_parse(input, false, params, &n_reasoning_tokens);
+        assert_equals(std::string("gamma"), msg.content);
+        assert_equals(int32_t(2), n_reasoning_tokens);
+    }
+
+    // Without token starts there is nothing to count.
+    {
+        auto parser = build_chat_peg_parser([](common_chat_peg_builder & p) {
+            return p.optional(p.reasoning(p.until("</think>")) + p.literal("</think>")) +
+                   p.content(p.rest()) +
+                   p.end();
+        });
+
+        common_chat_parser_params params;
+        params.parser = parser;
+
+        int32_t n_reasoning_tokens = -1;
+        const auto msg = common_chat_parse(common_chat_input("alpha beta</think>"), false, params, &n_reasoning_tokens);
+        assert_equals(std::string("alpha beta"), msg.reasoning_content);
+        assert_equals(int32_t(0), n_reasoning_tokens);
+    }
+
+    // Session counts generated reasoning tokens across partial feeds and ignores the generation prompt.
+    auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
+
+    common_chat_templates_inputs inputs;
+    inputs.messages         = { message_user };
+    inputs.tools            = { special_function_tool };
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+
+    common_chat_session_params tokenized;
+    tokenized.tokenize = [](const std::string & text) {
+        return fake_input(fake_tokenize({}, text));
+    };
+
+    auto feed_all = [](common_chat_session & session, const std::string & output) {
+        for (const auto & token : fake_tokenize({}, output)) {
+            session.feed(fake_input({ token }));
+        }
+        session.finish(common_chat_input());
+    };
+
+    {
+        common_chat_session session(tmpls.get(), nullptr, inputs, tokenized);
+        const std::string reasoning = "I'm\nthinking";
+        feed_all(session, reasoning + "</think>Let me check.");
+        assert_equals(reasoning, session.msg().reasoning_content);
+        assert_equals(std::string("Let me check."), session.msg().content);
+        assert_equals(int32_t(fake_tokenize({}, reasoning).size()), session.n_reasoning_tokens());
+    }
+
+    {
+        common_chat_templates_inputs off = inputs;
+        off.enable_thinking = false;
+        common_chat_session session(tmpls.get(), nullptr, off, tokenized);
+        feed_all(session, "Let me check.");
+        assert_equals(std::string("Let me check."), session.msg().content);
+        assert_equals(int32_t(0), session.n_reasoning_tokens());
+    }
+
+    {
+        common_chat_templates_inputs none = inputs;
+        none.reasoning_format = COMMON_REASONING_FORMAT_NONE;
+        common_chat_session session(tmpls.get(), nullptr, none, tokenized);
+        feed_all(session, "I'm\nthinking</think>Let me check.");
+        assert_equals(int32_t(0), session.n_reasoning_tokens());
+    }
+}
+
 static void test_chat_json_depth() {
     LOG_DBG("%s\n", __func__);
     const auto arrays = [](size_t n) {
@@ -10406,6 +10499,7 @@ int main(int argc, char ** argv) {
         test_tool_choice_prompt_hints();
         test_chat_session();
         test_qwen4_chat_session();
+        test_reasoning_token_count();
         test_chat_json_depth();
         test_reasoning_budget_tokens_per_request();
         test_reasoning_budget_message_per_request();

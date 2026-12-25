@@ -365,10 +365,12 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
 }
 
 json server_task_result_cmpl_final::usage_json_oaicompat() {
+    const int32_t n_reasoning = exclude_reasoning_from_usage ? n_reasoning_tokens : 0;
+    const int32_t completion_tokens = n_decoded - n_reasoning;
     return json {
-        {"completion_tokens", n_decoded},
+        {"completion_tokens", completion_tokens},
         {"prompt_tokens",     n_prompt_tokens},
-        {"total_tokens",      n_decoded + n_prompt_tokens},
+        {"total_tokens",      completion_tokens + n_prompt_tokens},
         {"prompt_tokens_details", json { {"cached_tokens", n_prompt_tokens_cache} }},
     };
 }

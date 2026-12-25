@@ -1961,16 +1961,61 @@ common_chat_input common_chat_input_tokenize(const llama_vocab * vocab, const st
     return input;
 }
 
+static int32_t count_reasoning_tokens(const common_peg_parse_context & ctx,
+                                      const common_peg_parse_result &  result,
+                                      size_t                           generated_offset) {
+    if (ctx.tokens.size() != ctx.input.size()) {
+        return 0;
+    }
+
+    std::vector<std::pair<size_t, size_t>> spans;
+    ctx.ast.visit(result, [&](const common_peg_ast_node & node) {
+        if (node.tag != common_chat_peg_builder::REASONING) {
+            return;
+        }
+        const size_t start = std::max(node.start, generated_offset);
+        const size_t end   = std::min(node.end, ctx.input.size());
+        if (start < end) {
+            spans.emplace_back(start, end);
+        }
+    });
+    if (spans.empty()) {
+        return 0;
+    }
+
+    std::sort(spans.begin(), spans.end());
+
+    int32_t n    = 0;
+    size_t  span = 0;
+    for (size_t i = generated_offset; i < ctx.tokens.size(); ++i) {
+        if (ctx.tokens[i] == LLAMA_TOKEN_NULL) {
+            continue;
+        }
+        while (span < spans.size() && i >= spans[span].second) {
+            span++;
+        }
+        if (span == spans.size()) {
+            break;
+        }
+        if (i >= spans[span].first) {
+            n++;
+        }
+    }
+    return n;
+}
+
 common_chat_msg common_chat_parse(const common_chat_input &         input,
                                   bool                              is_partial,
-                                  const common_chat_parser_params & params) {
-    return common_chat_peg_parse(params.parser, input, is_partial, params);
+                                  const common_chat_parser_params & params,
+                                  int32_t *                         n_reasoning_tokens) {
+    return common_chat_peg_parse(params.parser, input, is_partial, params, n_reasoning_tokens);
 }
 
 common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_parser,
                                       const common_chat_input &         input,
                                       bool                              is_partial,
-                                      const common_chat_parser_params & params) {
+                                      const common_chat_parser_params & params,
+                                      int32_t *                         n_reasoning_tokens) {
     // both branches must be lvalues, a temporary here would copy the arena on every call
     static const common_peg_arena content_only =
         build_chat_peg_parser([](common_chat_peg_builder & p) { return p.content(p.rest()) + p.end(); });
@@ -1995,6 +2040,10 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
 
     common_peg_parse_context ctx(std::move(effective_input.text), std::move(effective_input.tokens), flags);
     auto result = parser.parse(ctx);
+
+    if (n_reasoning_tokens) {
+        *n_reasoning_tokens = count_reasoning_tokens(ctx, result, params.generation_prompt.size());
+    }
 
     if (result.fail()) {
         // During partial parsing, return partial results if any AST nodes were captured
@@ -2118,7 +2167,7 @@ void common_chat_session::apply_sampling(common_params_sampling & sampling) cons
 const common_chat_msg & common_chat_session::feed(const common_chat_input & chunk) {
     GGML_ASSERT(!finished && "feed() after finish()");
     input.append(chunk);
-    auto msg = common_chat_parse(input, true, parser_params);
+    auto msg = common_chat_parse(input, true, parser_params, &reasoning_tokens);
     if (!msg.empty()) {
         result = std::move(msg);
     }
@@ -2129,7 +2178,7 @@ const common_chat_msg & common_chat_session::finish(const common_chat_input & ch
     GGML_ASSERT(!finished && "finish() called twice");
     finished = true;
     input.append(chunk);
-    auto msg = common_chat_parse(input, false, parser_params);
+    auto msg = common_chat_parse(input, false, parser_params, &reasoning_tokens);
     if (!msg.empty()) {
         result = std::move(msg);
     }

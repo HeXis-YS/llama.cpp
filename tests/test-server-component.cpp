@@ -1561,6 +1561,58 @@ static void test_stop_strings(testing & t) {
     }
 }
 
+static void test_exclude_reasoning_from_usage(testing & t) {
+    common_params params_base;
+    const auto eval = [&](const json & data) {
+        return server_schema::eval_llama_cmpl_schema(nullptr, params_base, {}, data);
+    };
+
+    t.assert_equal("default", false, eval(json::object()).exclude_reasoning_from_usage);
+    t.assert_equal("disabled", false, eval(json {{"exclude_reasoning_from_usage", false}}).exclude_reasoning_from_usage);
+    t.assert_equal("enabled", true, eval(json {{"exclude_reasoning_from_usage", true}}).exclude_reasoning_from_usage);
+
+    server_task_result_cmpl_final result{};
+    result.stop                  = STOP_TYPE_EOS;
+    result.stream                = false;
+    result.include_usage         = true;
+    result.oaicompat_model       = "test";
+    result.oaicompat_cmpl_id     = "cmpl-test";
+    result.n_decoded             = 10;
+    result.n_reasoning_tokens    = 4;
+    result.n_prompt_tokens       = 7;
+    result.n_prompt_tokens_cache = 2;
+    result.oaicompat_msg.role              = "assistant";
+    result.oaicompat_msg.reasoning_content = "thinking";
+    result.oaicompat_msg.content           = "answer";
+
+    const auto check_usage = [&](testing & t, const char * name, const json & usage, int completion, int prompt, int total) {
+        t.assert_equal(std::string(name) + " completion", completion, usage.at("completion_tokens").get<int>());
+        t.assert_equal(std::string(name) + " prompt", prompt, usage.at("prompt_tokens").get<int>());
+        t.assert_equal(std::string(name) + " total", total, usage.at("total_tokens").get<int>());
+        t.assert_equal(std::string(name) + " total matches sum", total, prompt + completion);
+        t.assert_equal(std::string(name) + " cached", 2, usage.at("prompt_tokens_details").at("cached_tokens").get<int>());
+    };
+
+    result.exclude_reasoning_from_usage = false;
+    check_usage(t, "disabled usage", result.usage_json_oaicompat(), 10, 7, 17);
+    check_usage(t, "disabled chat", result.to_json_oaicompat_chat().at("usage"), 10, 7, 17);
+
+    result.exclude_reasoning_from_usage = true;
+    check_usage(t, "enabled usage", result.usage_json_oaicompat(), 6, 7, 13);
+    check_usage(t, "enabled chat", result.to_json_oaicompat_chat().at("usage"), 6, 7, 13);
+
+    const json chunks = result.to_json_oaicompat_chat_stream();
+    t.assert_true("stream usage chunk", !chunks.empty() && chunks.back().at("choices").empty());
+    check_usage(t, "enabled stream", chunks.back().at("usage"), 6, 7, 13);
+
+    const json resp = result.to_json_oaicompat_resp();
+    t.assert_equal("responses output unchanged", 10, resp.at("usage").at("output_tokens").get<int>());
+    t.assert_equal("responses total unchanged", 17, resp.at("usage").at("total_tokens").get<int>());
+
+    const json anthropic = result.to_json_anthropic();
+    t.assert_equal("anthropic output unchanged", 10, anthropic.at("usage").at("output_tokens").get<int>());
+}
+
 //
 // glob_match
 //
@@ -1915,6 +1967,7 @@ int main(int argc, char ** argv) {
     t.test("glob_match",                      test_glob_match);
     t.test("dry_sequence_breakers",           test_dry_sequence_breakers);
     t.test("stop_strings",                    test_stop_strings);
+    t.test("exclude_reasoning_from_usage",    test_exclude_reasoning_from_usage);
     t.test("speech_convert",                  test_speech_convert);
     t.test("anthropic_text_content",          test_anthropic_text_content);
     t.test("pcm_f32_to_s16",                  test_pcm_f32_to_s16);

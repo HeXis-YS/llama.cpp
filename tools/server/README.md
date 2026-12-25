@@ -1546,6 +1546,8 @@ The `response_format` parameter supports both plain JSON output (e.g. `{"type": 
 
 `reasoning_format`: The reasoning format to be parsed. If set to `none`, it will output the raw generated text.
 
+`exclude_reasoning_from_usage`: Exclude generated reasoning tokens from `usage.completion_tokens` and `usage.total_tokens` in Chat Completions responses while keeping `usage.total_tokens` equal to `usage.prompt_tokens + usage.completion_tokens`. Reasoning tokens are recognized by the chat parser, so this has no effect when reasoning is not parsed, for example with `reasoning_format: "none"`. Default: `false`.
+
 `reasoning_control`: Arms realtime reasoning control for this completion so it can be ended early via `/v1/chat/completions/control`. Defaults to `false`.
 
 `parallel_tool_calls` : Whether to enable parallel/multiple tool calls (only supported on some models, verification is based on jinja template).

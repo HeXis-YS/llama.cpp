@@ -36,6 +36,9 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     add((new field_bool("return_tokens", params.return_tokens))
         ->set_desc("Return the raw generated token ids in the `tokens` field"));
 
+    add((new field_bool("exclude_reasoning_from_usage", params.exclude_reasoning_from_usage))
+        ->set_desc("Exclude generated reasoning tokens from usage completion_tokens and total_tokens in Chat Completions responses"));
+
     add((new field_bool("return_progress", params.return_progress))
         ->set_desc("Include prompt processing progress events in stream mode"));
 
