@@ -62,7 +62,7 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
 
         auto reasoning = p.eps();
         if (extract_reasoning) {
-            auto block = inputs.enable_thinking
+            auto block = inputs.enable_thinking.value_or(true)
                              ? p.literal(THINK_START) + p.space() +
                                    p.through(p.reasoning(p.until(THINK_END)), THINK_END)
                              : p.literal(THINK_START) + p.through(p.until(THINK_END), THINK_END);
