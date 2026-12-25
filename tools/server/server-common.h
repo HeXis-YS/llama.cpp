@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <queue>
 #include <string>
@@ -390,7 +391,7 @@ struct server_chat_params {
     bool allow_image;
     bool allow_audio;
     bool allow_video;
-    bool enable_thinking = true;
+    std::optional<bool> enable_thinking; // unset: use the chat template default
     int  reasoning_budget = -1;
     std::string reasoning_budget_message;
     std::string media_path;

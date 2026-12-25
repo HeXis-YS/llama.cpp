@@ -277,7 +277,7 @@ common_chat_params deepseek_dialect::init(
             tool_calls = p.optional(tool_calls);
         }
 
-        if (extract_reasoning && inputs.enable_thinking) {
+        if (extract_reasoning && inputs.enable_thinking.value_or(false)) {
             // V4.1 renders a continuation without reasoning as "<｜Assistant｜></think>" even in thinking mode,
             // so consume the bare THINK_END too or it leaks into the content
             reasoning = is_v41 ? p.optional((THINK_START + p.reasoning(p.until(THINK_END)) + THINK_END) | p.literal(THINK_END))

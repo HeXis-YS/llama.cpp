@@ -14,6 +14,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -308,8 +309,8 @@ struct common_chat_templates_inputs {
     common_chat_tool_choice               tool_choice         = COMMON_CHAT_TOOL_CHOICE_AUTO;
     bool                                  prompt_hints        = true;
     bool                                  parallel_tool_calls = false;
-    common_reasoning_format               reasoning_format    = COMMON_REASONING_FORMAT_NONE; // TODO: refactor this to "bool enable_thinking"
-    bool                                  enable_thinking     = true;
+    common_reasoning_format               reasoning_format    = COMMON_REASONING_FORMAT_NONE;
+    std::optional<bool>                   enable_thinking     = true; // unset: let the template default decide
     std::chrono::system_clock::time_point now                 = std::chrono::system_clock::now();
     std::map<std::string, std::string>    chat_template_kwargs;
     bool                                  add_bos = false;
@@ -508,8 +509,6 @@ const char *            common_reasoning_format_name(common_reasoning_format for
 common_reasoning_format common_reasoning_format_from_name(const std::string & format);
 
 common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const common_json & tool_choice, const std::vector<common_chat_tool> & tools);
-
-bool common_chat_templates_support_enable_thinking(const common_chat_templates * chat_templates);
 
 // Parses a JSON array of messages in OpenAI's chat completion API format.
 std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const common_json & messages);

@@ -403,21 +403,6 @@ common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const common_jso
     return choice;
 }
 
-bool common_chat_templates_support_enable_thinking(const common_chat_templates * chat_templates) {
-    common_chat_templates_inputs inputs;
-    inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
-    common_chat_msg msg;
-    msg.role    = "user";
-    msg.content = "test";
-    inputs.messages = { msg };
-    inputs.enable_thinking = true;
-    inputs.add_generation_prompt = true;
-    inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
-
-    auto params = common_chat_templates_apply(chat_templates, inputs);
-    return params.supports_thinking;
-}
-
 std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messages) {
     std::vector<common_chat_msg> msgs;
 
@@ -1306,8 +1291,10 @@ common_chat_prompt common_chat_template_direct_apply_impl(
             : messages_inp_normalizer(tmpl.original_caps()).normalize(inputs.messages)},
         {"bos_token", tmpl.bos_token()},
         {"eos_token", tmpl.eos_token()},
-        {"enable_thinking", inputs.enable_thinking},
     };
+    if (inputs.enable_thinking.has_value()) {
+        inp["enable_thinking"] = *inputs.enable_thinking;
+    }
     if (tools_override.has_value() || !inputs.tools.empty()) {
         inp["tools"] = tools_override.has_value() ? *tools_override : inputs.tools;
     }

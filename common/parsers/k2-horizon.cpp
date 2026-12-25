@@ -37,7 +37,7 @@ common_chat_params k2_horizon_dialect::init(
     const std::string call_format = inputs.extra_context.value("tool_call_format", "xml");
 
     // Templates that handle enable_thinking disable it with an empty <ifm|think></ifm|think> block for every effort
-    const bool thinking_off = !inputs.enable_thinking && tmpl.source().find("enable_thinking") != std::string::npos;
+    const bool thinking_off = !inputs.enable_thinking.value_or(true) && tmpl.source().find("enable_thinking") != std::string::npos;
     const std::string think = thinking_off       ? "ifm|think"        :
                               effort == "medium" ? "ifm|think_fast"   :
                               effort == "low"    ? "ifm|think_faster" : "ifm|think";

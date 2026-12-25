@@ -1691,6 +1691,7 @@ json oaicompat_chat_params_parse(
 
     // merge the template args provided from command line with the args provided in the user request
     auto chat_template_kwargs_object = json_value(body, "chat_template_kwargs", json::object());
+    const bool request_enable_thinking = chat_template_kwargs_object.is_object() && chat_template_kwargs_object.contains("enable_thinking");
     inputs.chat_template_kwargs = opt.chat_template_kwargs;
     for (const auto & item : chat_template_kwargs_object.items()) {
         inputs.chat_template_kwargs[item.key()] = item.value().dump();
@@ -1705,6 +1706,8 @@ json oaicompat_chat_params_parse(
     } else if (!enable_thinking_kwarg.empty() && enable_thinking_kwarg[0] == '"') {
         throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
     }
+    // keep inputs.enable_thinking as the single source of truth for the template variable
+    inputs.chat_template_kwargs.erase("enable_thinking");
 
     // Parse the OAI "reasoning_effort" field; "none" (or "off") disables reasoning.
     if (body.contains("reasoning_effort")) {
@@ -1722,6 +1725,9 @@ json oaicompat_chat_params_parse(
             const auto rejected = caps.at("reasoning_effort_rejected").get<std::vector<std::string>>();
             if (std::find(rejected.begin(), rejected.end(), reasoning_effort) != rejected.end()) {
                 throw std::invalid_argument("reasoning_effort \"" + reasoning_effort + "\" is not supported by the chat template, supported levels: " + string_join(levels, ", "));
+            }
+            if (!request_enable_thinking) {
+                inputs.enable_thinking = true;
             }
             inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
         }
