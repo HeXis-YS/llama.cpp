@@ -4090,6 +4090,10 @@ private:
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
 
+                        if (spec) {
+                            common_speculative_set_prompt_end(spec.get(), slot.id, input_tokens.pos_next());
+                        }
+
                         SLT_TRC(slot, "new prompt, n_ctx_slot = %d, n_keep = %d, task.n_tokens = %d\n",
                                 slot.n_ctx, slot.task->params.n_keep, slot.task->n_tokens());
 
@@ -4799,6 +4803,31 @@ private:
         } else {
             // success, apply batch metrics
             metrics_post_decode(off, batch.view.size(), has_output);
+        }
+
+        // --spec-draft-window: drop draft KV rows older than the window before feeding this view
+        if (spec && ctx_dft && params_base.speculative.draft.n_window > 0) {
+            std::unordered_map<llama_seq_id, llama_pos> seq_pos_min;
+            const auto add_pos = [&](llama_seq_id sid, llama_pos pos) {
+                auto it = seq_pos_min.find(sid);
+                if (it == seq_pos_min.end()) {
+                    seq_pos_min.emplace(sid, pos);
+                } else {
+                    it->second = std::min(it->second, pos);
+                }
+            };
+            for (const auto & tok : batch.view.tokens) {
+                add_pos(tok.seq_id, tok.pos[0]);
+                for (const llama_seq_id sid : tok.seq_ids_extra) {
+                    add_pos(sid, tok.pos[0]);
+                }
+            }
+            for (const auto & [sid, pos_min] : seq_pos_min) {
+                const llama_pos hi = pos_min - params_base.speculative.draft.n_window;
+                if (hi > 0) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), sid, 0, hi);
+                }
+            }
         }
 
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
