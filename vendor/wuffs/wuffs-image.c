@@ -19,7 +19,7 @@ unsigned char * wuffs_image_load_rgb_from_memory(const unsigned char * buffer, s
     if (len > INT_MAX) {
         return NULL;
     }
-    // Wuffs premultiplies alpha when converting to RGB. Keep STB's behavior of dropping alpha.
+    // Composite alpha onto white so transparent regions do not expose garbage RGB.
     unsigned char * data = stbi_load_from_memory(buffer, (int) len, x, y, NULL, 4);
     if (!data) {
         return NULL;
@@ -27,9 +27,11 @@ unsigned char * wuffs_image_load_rgb_from_memory(const unsigned char * buffer, s
 
     const size_t n_pixels = (size_t) *x * (size_t) *y;
     for (size_t i = 0; i < n_pixels; i++) {
-        data[3 * i + 0] = data[4 * i + 0];
-        data[3 * i + 1] = data[4 * i + 1];
-        data[3 * i + 2] = data[4 * i + 2];
+        const unsigned int a   = data[4 * i + 3];
+        const unsigned int inv = 255u - a;
+        data[3 * i + 0] = (unsigned char) ((data[4 * i + 0] * a + 255u * inv + 127u) / 255u);
+        data[3 * i + 1] = (unsigned char) ((data[4 * i + 1] * a + 255u * inv + 127u) / 255u);
+        data[3 * i + 2] = (unsigned char) ((data[4 * i + 2] * a + 255u * inv + 127u) / 255u);
     }
     return data;
 }

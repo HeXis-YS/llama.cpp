@@ -145,6 +145,21 @@ float parse_rational(const char * s) {
     return 0.0f;
 }
 
+static bool ffmpeg_pix_fmt_has_alpha(const char * pix_fmt) {
+    if (!pix_fmt || !pix_fmt[0]) {
+        return false;
+    }
+    return strncmp(pix_fmt, "yuva", 4) == 0 ||
+           strncmp(pix_fmt, "ayuv", 4) == 0 ||
+           strncmp(pix_fmt, "rgba", 4) == 0 ||
+           strncmp(pix_fmt, "bgra", 4) == 0 ||
+           strncmp(pix_fmt, "argb", 4) == 0 ||
+           strncmp(pix_fmt, "abgr", 4) == 0 ||
+           strncmp(pix_fmt, "gbrap", 5) == 0 ||
+           strncmp(pix_fmt, "ya", 2) == 0 ||
+           strcmp(pix_fmt, "pal8") == 0;
+}
+
 struct ffmpeg_video {
     std::string path;
     std::vector<uint8_t> input_buf; // non-empty when opened from a buffer
@@ -163,6 +178,7 @@ struct ffmpeg_video {
     subprocess_handle sp;
 
     bool has_fps_mode = true;
+    bool has_alpha    = false;
 
     bool is_buf_input() const {
         return !input_buf.empty();
@@ -176,7 +192,7 @@ struct ffmpeg_video {
             ffprobe_bin.c_str(),
             "-v", "quiet",
             "-show_program_version",
-            "-show_entries", "stream=width,height,sample_aspect_ratio,r_frame_rate,nb_frames,duration,start_time:stream_side_data=rotation",
+            "-show_entries", "stream=width,height,pix_fmt,sample_aspect_ratio,r_frame_rate,nb_frames,duration,start_time:stream_side_data=rotation",
             "-select_streams", "v:0",
             "-of", "default=noprint_wrappers=1",
         };
@@ -223,6 +239,8 @@ struct ffmpeg_video {
                 info.width = (uint32_t)atoi(val);
             } else if (strcmp(key, "height") == 0) {
                 info.height = (uint32_t)atoi(val);
+            } else if (strcmp(key, "pix_fmt") == 0) {
+                has_alpha = ffmpeg_pix_fmt_has_alpha(val);
             } else if (strcmp(key, "r_frame_rate") == 0) {
                 info.fps = parse_rational(val);
             } else if (strcmp(key, "nb_frames") == 0 && strcmp(val, "N/A") != 0) {
@@ -318,8 +336,8 @@ struct ffmpeg_video {
         } else if (scale) {
             // B=0 C=0.5 bicubic on RGB is closest to Pillow
             snprintf(vf, sizeof(vf),
-                    "format=rgb24,scale=%u:%u:flags=bicubic+accurate_rnd+full_chroma_int:param0=0:param1=0.5",
-                    width, height);
+                    "format=%s,scale=%u:%u:flags=bicubic+accurate_rnd+full_chroma_int:param0=0:param1=0.5",
+                    has_alpha ? "rgba" : "rgb24", width, height);
         }
         if (vf[0]) {
             cmd.push_back("-vf");
@@ -334,7 +352,7 @@ struct ffmpeg_video {
         cmd.push_back("-f");
         cmd.push_back("rawvideo");
         cmd.push_back("-pix_fmt");
-        cmd.push_back("rgb24");
+        cmd.push_back(has_alpha ? "rgba" : "rgb24");
         cmd.push_back("pipe:1");
         cmd.push_back("-loglevel");
         cmd.push_back("error");
@@ -418,8 +436,32 @@ bool ffmpeg_read_frame(void * state, unsigned char * rgb, uint32_t width, uint32
     if (!v->pcm.empty()) {
         std::vector<float>().swap(v->pcm); // no longer needed
     }
-    LOG_DBG("%s: reading a frame, expecting %zu bytes (%ux%u)\n", __func__, (size_t) width * height * 3, width, height);
-    return v->read(rgb, (size_t) width * height * 3);
+    if (!v->has_alpha) {
+        LOG_DBG("%s: reading a frame, expecting %zu bytes (%ux%u)\n", __func__, (size_t) width * height * 3, width, height);
+        return v->read(rgb, (size_t) width * height * 3);
+    }
+
+    const size_t n_pixels = (size_t) width * height;
+    LOG_DBG("%s: reading an RGBA frame, expecting %zu bytes (%ux%u)\n", __func__, n_pixels * 4, width, height);
+    if (!rgb) {
+        return v->read(nullptr, n_pixels * 4);
+    }
+
+    v->skip_buf.resize(n_pixels * 4);
+    if (!v->read(v->skip_buf.data(), n_pixels * 4)) {
+        return false;
+    }
+
+    // Composite alpha onto white so transparent regions do not expose garbage RGB.
+    const uint8_t * src = v->skip_buf.data();
+    for (size_t i = 0; i < n_pixels; ++i) {
+        const uint32_t a   = src[4 * i + 3];
+        const uint32_t inv = 255u - a;
+        rgb[3 * i + 0] = (uint8_t) ((src[4 * i + 0] * a + 255u * inv + 127u) / 255u);
+        rgb[3 * i + 1] = (uint8_t) ((src[4 * i + 1] * a + 255u * inv + 127u) / 255u);
+        rgb[3 * i + 2] = (uint8_t) ((src[4 * i + 2] * a + 255u * inv + 127u) / 255u);
+    }
+    return true;
 }
 
 const float * ffmpeg_read_audio(void * state, int sample_rate, size_t * n_samples) {
