@@ -27,12 +27,12 @@ struct fattn_bf16_d512_k_eq_v_rope {
 
 template <bool use_k_eq_v>
 struct fattn_bf16_d512_k_eq_v_smem {
-    uint32_t K_rope_bf16[1][1];
+    float K_rope_f32[1][1];
 };
 
 template <>
 struct fattn_bf16_d512_k_eq_v_smem<true> {
-    uint32_t K_rope_bf16[16][65]; // 128 rotated dims (0..63 and 256..319) = 64 uint32 + 1 pad
+    float K_rope_f32[16][128]; // 128 rotated dims (0..63 and 256..319) in exact FP32 (8 KiB)
 };
 
 static constexpr __host__ __device__ int fattn_tile_bf16_d512_nwarps(const int ncols) {
@@ -43,10 +43,13 @@ static constexpr __host__ __device__ int fattn_tile_bf16_d512_occupancy(const in
     return ncols <= 16 ? 2 : 1;
 }
 
-static __device__ __forceinline__ uint16_t fattn_bf16_float_to_bf16_rn(const float f) {
-    uint32_t u = __float_as_uint(f);
-    u += 0x7FFFu + ((u >> 16) & 1u);
-    return static_cast<uint16_t>(u >> 16);
+// XOR bank swizzles keep KV_bf16 (16 KiB) + K_rope_f32 (8 KiB) at exactly 24 KiB with 0 bank conflicts.
+static __device__ __forceinline__ int fattn_bf16_d512_swiz_kv(const int row, const int col) {
+    return col ^ row ^ ((col >> 3) & 16);
+}
+
+static __device__ __forceinline__ int fattn_bf16_d512_swiz_rope(const int row, const int col) {
+    return col ^ row ^ ((col >> 2) & 16);
 }
 
 template <int nwarps>
@@ -54,7 +57,7 @@ static __device__ __forceinline__ void fattn_tile_bf16_d512_load_kv(
         const uint32_t * __restrict__ kv_base,
         const int stride_kv,
         const int k_base,
-        uint32_t (&kv_bf16)[16][257]) {
+        uint32_t (&kv_bf16)[16][256]) {
     const int tx = threadIdx.x;
 #pragma unroll
     for (int r0 = 0; r0 < 16; r0 += nwarps) {
@@ -62,7 +65,8 @@ static __device__ __forceinline__ void fattn_tile_bf16_d512_load_kv(
         const uint32_t * row_u32 = kv_base + int64_t(k_base + row) * stride_kv;
 #pragma unroll
         for (int u0 = 0; u0 < 256; u0 += 32) {
-            kv_bf16[row][u0 + tx] = row_u32[u0 + tx];
+            const int c = u0 + tx;
+            kv_bf16[row][fattn_bf16_d512_swiz_kv(row, c)] = row_u32[c];
         }
     }
 }
@@ -77,9 +81,8 @@ static __device__ __forceinline__ void fattn_tile_bf16_d512_load_v_and_rope(
         const float kn0_0, const float kn0_1,
         const float kn1_0, const float kn1_1,
         const float ifreq_0, const float ifreq_1,
-        uint32_t (&kv_bf16)[16][257],
-        uint32_t (&k_rope_bf16)[16][65]) {
-    constexpr int warp_size = 32;
+        uint32_t (&kv_bf16)[16][256],
+        float (&k_rope_f32)[16][128]) {
     const int tx = threadIdx.x;
     const bool use_yarn  = k_eq_v.ext_factor != 0.0f;
     const float inv_corr = use_yarn ? (1.0f / fmaxf(0.001f, k_eq_v.corr_dim1 - k_eq_v.corr_dim0)) : 0.0f;
@@ -91,7 +94,8 @@ static __device__ __forceinline__ void fattn_tile_bf16_d512_load_v_and_rope(
         const uint32_t * row_u32 = v_base + int64_t(k_base + row) * stride_v;
 #pragma unroll
         for (int u0 = 0; u0 < 256; u0 += 32) {
-            kv_bf16[row][u0 + tx] = row_u32[u0 + tx];
+            const int c = u0 + tx;
+            kv_bf16[row][fattn_bf16_d512_swiz_kv(row, c)] = row_u32[c];
         }
 
         // Same warp loaded row into kv_bf16, so a warp barrier suffices before reconstructing rotated K.
@@ -101,8 +105,9 @@ static __device__ __forceinline__ void fattn_tile_bf16_d512_load_v_and_rope(
 
 #pragma unroll
         for (int pg = 0; pg < 2; ++pg) {
-            const uint32_t p0_in = kv_bf16[row][pg * 16 + (tx >> 1)];
-            const uint32_t p1_in = kv_bf16[row][128 + pg * 16 + (tx >> 1)];
+            const int c0 = pg * 16 + (tx >> 1);
+            const uint32_t p0_in = kv_bf16[row][fattn_bf16_d512_swiz_kv(row, c0)];
+            const uint32_t p1_in = kv_bf16[row][fattn_bf16_d512_swiz_kv(row, 128 + c0)];
 
             const float raw0 = __uint_as_float((tx & 1) ? (p0_in & 0xFFFF0000u) : (p0_in << 16));
             const float raw1 = __uint_as_float((tx & 1) ? (p1_in & 0xFFFF0000u) : (p1_in << 16));
@@ -131,16 +136,8 @@ static __device__ __forceinline__ void fattn_tile_bf16_d512_load_v_and_rope(
             const float k0 = v0 * cos_t - v1 * sin_t;
             const float k1 = v0 * sin_t + v1 * cos_t;
 
-            const uint32_t b0 = fattn_bf16_float_to_bf16_rn(k0);
-            const uint32_t b1 = fattn_bf16_float_to_bf16_rn(k1);
-
-            const uint32_t packed0 = b0 | (ggml_cuda_shfl_xor(b0, 1, warp_size) << 16);
-            const uint32_t packed1 = b1 | (ggml_cuda_shfl_xor(b1, 1, warp_size) << 16);
-
-            if ((tx & 1) == 0) {
-                k_rope_bf16[row][pg * 16 + (tx >> 1)]      = packed0;
-                k_rope_bf16[row][32 + pg * 16 + (tx >> 1)] = packed1;
-            }
+            k_rope_f32[row][fattn_bf16_d512_swiz_rope(row, pg * 32 + tx)]      = k0;
+            k_rope_f32[row][fattn_bf16_d512_swiz_rope(row, 64 + pg * 32 + tx)] = k1;
         }
     }
 }
@@ -192,8 +189,8 @@ static __global__ void flash_attn_tile_bf16_d512(
     const uint32_t * V_u32 = V_ptr + s23 * sequence + int64_t(s22) * (head0 / gqa_ratio);
     const half     * maskh = mask_ptr ? mask_ptr + s33 * (sequence % ne33) + s32 * (head0 % ne32) : nullptr;
 
-    // Padded row stride (+1) eliminates bank conflicts across lanes 0..15.
-    __shared__ uint32_t KV_bf16[nbatch_fa][257];
+    // Exact 24 KiB shared memory (16 KiB KV_bf16 + 8 KiB K_rope_f32), swizzled for 0 bank conflicts.
+    __shared__ uint32_t KV_bf16[nbatch_fa][256];
     __shared__ fattn_bf16_d512_k_eq_v_smem<use_k_eq_v> k_eq_v_smem;
 
     float2 Q_r[cpw][8];
@@ -257,12 +254,12 @@ static __global__ void flash_attn_tile_bf16_d512(
     const int32_t * k_pos_seq = use_k_eq_v ? (k_eq_v.k_pos + int64_t(sequence) * k_eq_v.s_k_pos) : nullptr;
 
     for (int k_VKQ_0 = blockIdx.y * nbatch_fa; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y * nbatch_fa) {
-        // 1. Load 16 rows of K (or shared V + fused rotated K reconstruction when use_k_eq_v).
+        // 1. Load 16 rows of K (or shared V + fused rotated K reconstruction in FP32 when use_k_eq_v).
         if constexpr (use_k_eq_v) {
             fattn_tile_bf16_d512_load_v_and_rope<nwarps>(
                 V_u32, s21, k_VKQ_0, k_pos_seq, k_eq_v,
                 kn0_0, kn0_1, kn1_0, kn1_1, ifreq_0, ifreq_1,
-                KV_bf16, k_eq_v_smem.K_rope_bf16);
+                KV_bf16, k_eq_v_smem.K_rope_f32);
         } else {
             fattn_tile_bf16_d512_load_kv<nwarps>(K_u32, s11, k_VKQ_0, KV_bf16);
         }
@@ -279,18 +276,24 @@ static __global__ void flash_attn_tile_bf16_d512(
         for (int p = 0; p < 8; ++p) {
 #pragma unroll
             for (int s = 0; s < 16; ++s) {
-                uint32_t kp;
+                float k0, k1;
                 if constexpr (use_k_eq_v) {
                     if (p < 2) {
-                        kp = k_eq_v_smem.K_rope_bf16[row][half_id * 32 + p * 16 + s];
+                        const int c = half_id * 64 + p * 32 + s * 2;
+                        k0 = k_eq_v_smem.K_rope_f32[row][fattn_bf16_d512_swiz_rope(row, c + 0)];
+                        k1 = k_eq_v_smem.K_rope_f32[row][fattn_bf16_d512_swiz_rope(row, c + 1)];
                     } else {
-                        kp = KV_bf16[row][half_id * 128 + p * 16 + s];
+                        const int c = half_id * 128 + p * 16 + s;
+                        const uint32_t kp = KV_bf16[row][fattn_bf16_d512_swiz_kv(row, c)];
+                        k0 = __uint_as_float(kp << 16);
+                        k1 = __uint_as_float(kp & 0xFFFF0000u);
                     }
                 } else {
-                    kp = KV_bf16[row][half_id * 128 + p * 16 + s];
+                    const int c = half_id * 128 + p * 16 + s;
+                    const uint32_t kp = KV_bf16[row][fattn_bf16_d512_swiz_kv(row, c)];
+                    k0 = __uint_as_float(kp << 16);
+                    k1 = __uint_as_float(kp & 0xFFFF0000u);
                 }
-                const float k0 = __uint_as_float(kp << 16);
-                const float k1 = __uint_as_float(kp & 0xFFFF0000u);
 
 #pragma unroll
                 for (int jc0 = 0; jc0 < cpw; ++jc0) {
@@ -353,7 +356,7 @@ static __global__ void flash_attn_tile_bf16_d512(
 
 #pragma unroll
             for (int p = 0; p < 8; ++p) {
-                const uint32_t vp = KV_bf16[k][p * 32 + tx];
+                const uint32_t vp = KV_bf16[k][fattn_bf16_d512_swiz_kv(k, p * 32 + tx)];
                 const float v0 = __uint_as_float(vp << 16);
                 const float v1 = __uint_as_float(vp & 0xFFFF0000u);
 
