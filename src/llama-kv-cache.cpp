@@ -56,7 +56,7 @@ static bool can_use_k_eq_v_single_cache(
     }
 
     // Verify Gemma 4 proportional RoPE pattern: [1.0f]*64 + [>=1e20f]*192.
-    if (ml.rope_freqs->buffer != nullptr) {
+    if (ml.rope_freqs->buffer != nullptr && ml.rope_freqs->data != nullptr) {
         float freqs[256];
         ggml_backend_tensor_get(ml.rope_freqs, freqs, 0, sizeof(freqs));
         for (int i = 0; i < 64; ++i) {
