@@ -5761,6 +5761,46 @@ void ggml_flash_attn_ext_add_indexed_bias(
     ggml_flash_attn_ext_set_bias(a, bias, bias_idxs);
 }
 
+void ggml_flash_attn_ext_set_k_eq_v_rope(
+        struct ggml_tensor * a,
+        struct ggml_tensor * k_norm,
+        struct ggml_tensor * k_pos,
+        int32_t              n_rot_pairs,
+        float                freq_base,
+        float                freq_scale,
+        float                ext_factor,
+        float                attn_factor,
+        float                corr_dim0,
+        float                corr_dim1) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+
+    if (!k_norm && !k_pos) {
+        a->src[8] = NULL;
+        a->src[9] = NULL;
+        return;
+    }
+
+    GGML_ASSERT(k_norm != NULL && k_pos != NULL);
+    GGML_ASSERT(k_norm->type == GGML_TYPE_F32 && ggml_is_contiguous(k_norm));
+    GGML_ASSERT(k_norm->ne[0] == a->src[1]->ne[0]);
+    GGML_ASSERT(k_pos->type == GGML_TYPE_I32 && ggml_is_contiguous(k_pos));
+    GGML_ASSERT(k_pos->ne[0] == a->src[1]->ne[1]);
+    GGML_ASSERT(k_pos->ne[1] == a->src[1]->ne[3]);
+    GGML_ASSERT(a->src[1]->ne[0] == a->src[2]->ne[0]);
+    GGML_ASSERT(n_rot_pairs > 0 && n_rot_pairs * 2 <= a->src[1]->ne[0]);
+
+    a->src[8] = k_norm;
+    a->src[9] = k_pos;
+
+    ggml_set_op_params_f32(a,  5, freq_base);
+    ggml_set_op_params_f32(a,  6, freq_scale);
+    ggml_set_op_params_f32(a,  7, ext_factor);
+    ggml_set_op_params_f32(a,  8, attn_factor);
+    ggml_set_op_params_f32(a,  9, corr_dim0);
+    ggml_set_op_params_f32(a, 10, corr_dim1);
+    ggml_set_op_params_i32(a, 11, n_rot_pairs);
+}
+
 // ggml_flash_attn_back
 
 struct ggml_tensor * ggml_flash_attn_back(

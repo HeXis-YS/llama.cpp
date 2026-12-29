@@ -887,11 +887,15 @@ bool llm_graph_input_attn_k_dsa_iswa::can_reuse(const llm_graph_params & params)
     return res;
 }
 
+bool llm_graph_input_attn_kv_iswa::is_k_eq_v(int32_t il) const {
+    return mctx && mctx->get_base()->is_k_eq_v(il);
+}
+
 void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (self_k_idxs && self_k_idxs->buffer) {
         mctx->get_base()->set_input_k_idxs(self_k_idxs, ubatch);
-        if (self_v_idxs) {
+        if (self_v_idxs && self_v_idxs->buffer) {
             mctx->get_base()->set_input_v_idxs(self_v_idxs, ubatch);
         }
     }
@@ -899,10 +903,14 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     // the kq mask guards on its own buffer: shared cells leave idxs unbacked while the mask stays live
     mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
 
+    if (self_k_pos && self_k_pos->buffer) {
+        mctx->get_base()->set_input_k_pos(self_k_pos);
+    }
+
     // swa tensors may not be allocated if there are no SWA attention layers
     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
         mctx->get_swa()->set_input_k_idxs(self_k_idxs_swa, ubatch);
-        if (self_v_idxs_swa) {
+        if (self_v_idxs_swa && self_v_idxs_swa->buffer) {
             mctx->get_swa()->set_input_v_idxs(self_v_idxs_swa, ubatch);
         }
     }
@@ -925,6 +933,10 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
 
     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
         res &= can_reuse_attn_mask(self_attn_mask, mctx->get_base(), params.ubatch, params.cparams);
+    }
+
+    if (self_k_pos && self_k_pos->buffer) {
+        res &= self_k_pos->ne[0] == (int64_t) mctx->get_base()->get_n_kv();
     }
 
     // swa tensors may not be allocated if there are no SWA attention layers
@@ -3233,7 +3245,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il,
          ggml_tensor * k_scale,
-         ggml_tensor * v_scale) const {
+         ggml_tensor * v_scale,
+         ggml_tensor * k_eq_v_norm,
+         ggml_tensor * k_eq_v_pos) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3283,6 +3297,20 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
         ggml_flash_attn_ext_set_sinks(cur, sinks);
+        if (k_eq_v_norm && k_eq_v_pos) {
+            const llama_rope_params rp = model.get_rope_params(cparams, il);
+            float corr_dim0 = 0.0f;
+            float corr_dim1 = 0.0f;
+            if (rp.ext_factor != 0.0f) {
+                const float inv_2log = 1.0f / (2.0f * logf(rp.freq_base));
+                const float start = rp.n_rot * logf(rp.n_ctx_orig / (rp.beta_fast * 2.0f * (float) M_PI)) * inv_2log;
+                const float end   = rp.n_rot * logf(rp.n_ctx_orig / (rp.beta_slow * 2.0f * (float) M_PI)) * inv_2log;
+                corr_dim0 = std::max(0.0f, floorf(start));
+                corr_dim1 = std::min(float(rp.n_rot - 1), ceilf(end));
+            }
+            ggml_flash_attn_ext_set_k_eq_v_rope(cur, k_eq_v_norm, k_eq_v_pos,
+                    64, rp.freq_base, rp.freq_scale, rp.ext_factor, rp.attn_factor, corr_dim0, corr_dim1);
+        }
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
@@ -3878,12 +3906,17 @@ static ggml_tensor * build_attn_iswa_impl(
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
     }
 
+    const bool is_k_eq_v = !is_swa && !use_kv_cur && mctx_cur->is_k_eq_v(il);
+
     ggml_tensor * q = q_cur;
     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
-    ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
+    ggml_tensor * v = use_kv_cur ? v_cur : (is_k_eq_v ? k : mctx_cur->get_v(ctx0, il));
+
+    ggml_tensor * k_eq_v_norm = is_k_eq_v ? mctx_cur->get_k_norm(il) : nullptr;
+    ggml_tensor * k_eq_v_pos  = is_k_eq_v ? inp->get_k_pos() : nullptr;
 
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), k_eq_v_norm, k_eq_v_pos);
     gctx.cb(cur, "kqv_out", il);
 
     if (v_rot) {
@@ -4138,6 +4171,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
     {
         inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
+        inp->self_k_pos  = mctx_cur->get_base()->build_input_k_pos(ctx0);
 
         inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
     }

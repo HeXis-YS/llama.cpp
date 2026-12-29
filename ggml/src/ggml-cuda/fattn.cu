@@ -815,6 +815,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
+    if (ggml_flash_attn_ext_has_k_eq_v_rope(dst)) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
     // with kv_rows the kernel iterates over the mask columns
     const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
 
