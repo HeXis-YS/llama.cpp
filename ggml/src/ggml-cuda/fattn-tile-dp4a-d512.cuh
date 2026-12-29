@@ -32,16 +32,24 @@ template <bool use_k_eq_v>
 struct fattn_d512_k_eq_v_smem {
     int   K_rope_qs[1][1];
     float K_rope_d [1][1];
-    float k_norm_s [1];
-    float inv_freq_s[1];
 };
 
 template <>
 struct fattn_d512_k_eq_v_smem<true> {
     int   K_rope_qs[32][33]; // 4 blocks (ib = 0, 1, 8, 9) * 8 int32 + 1 pad
     float K_rope_d [32][5];  // 4 blocks + 1 pad
-    float k_norm_s [128];    // dims 0..63 and 256..319
-    float inv_freq_s[64];    // powf(theta_scale, d0) for d0 = 0..63
+};
+
+template <bool q_in_regs, int ncols>
+struct fattn_d512_q_smem {
+    int   Q_qs[ncols][128];
+    float Q_d [ncols][16];
+};
+
+template <int ncols>
+struct fattn_d512_q_smem<true, ncols> {
+    int   Q_qs[1][1];
+    float Q_d [1][1];
 };
 
 static constexpr __host__ __device__ int fattn_tile_dp4a_d512_nwarps(const int ncols) {
@@ -49,7 +57,8 @@ static constexpr __host__ __device__ int fattn_tile_dp4a_d512_nwarps(const int n
 }
 
 static constexpr __host__ __device__ int fattn_tile_dp4a_d512_occupancy(const int ncols, const bool use_k_eq_v = false) {
-    return (use_k_eq_v || ncols == 32) ? 1 : 2;
+    GGML_UNUSED(use_k_eq_v);
+    return ncols <= 8 ? 2 : 1;
 }
 
 template <int nwarps>
@@ -90,6 +99,116 @@ static __device__ __forceinline__ void fattn_tile_dp4a_d512_load_kv(
     }
 }
 
+template <int nwarps>
+static __device__ __forceinline__ void fattn_tile_dp4a_d512_load_v_and_rope(
+        const block_q8_0 * __restrict__ v_base,
+        const int stride_v,
+        const int k_base,
+        const int32_t * __restrict__ k_pos_seq,
+        const fattn_d512_k_eq_v_rope & k_eq_v,
+        const float kn0_0, const float kn0_1,
+        const float kn1_0, const float kn1_1,
+        const float ifreq_0, const float ifreq_1,
+        int   (&kv_qs)[32][129],
+        float (&kv_d) [32][17],
+        int   (&k_rope_qs)[32][33],
+        float (&k_rope_d) [32][5]) {
+    constexpr int warp_size = 32;
+    const uint32_t tx = threadIdx.x;
+    const int shift   = (int(tx) & 3) * 8;
+    const int lane_q  = int(tx) >> 2;
+    const bool use_yarn = k_eq_v.ext_factor != 0.0f;
+    const float inv_corr = use_yarn ? (1.0f / fmaxf(0.001f, k_eq_v.corr_dim1 - k_eq_v.corr_dim0)) : 0.0f;
+    const float mscale   = use_yarn ? (k_eq_v.attn_factor * (1.0f + 0.1f * logf(1.0f / k_eq_v.freq_scale))) : k_eq_v.attn_factor;
+
+#pragma unroll
+    for (int r0 = 0; r0 < 32; r0 += nwarps) {
+        const int row = r0 + threadIdx.y;
+        const uint16_t * row_u16 = reinterpret_cast<const uint16_t *>(v_base + int64_t(k_base + row) * stride_v);
+        uint16_t * dst_qs_u16 = reinterpret_cast<uint16_t *>(&kv_qs[row][0]);
+
+#pragma unroll
+        for (uint32_t u0 = 0; u0 < 272u; u0 += 32u) {
+            const uint32_t u = u0 + tx;
+            if (u0 + 32u <= 272u || u < 272u) {
+                const uint16_t val = row_u16[u];
+                const uint32_t ib  = (u * 3856u) >> 16; // exact u / 17 for 0 <= u < 272
+                const uint32_t off = u - ib * 17u;
+                if (off == 0u) {
+                    half h;
+                    memcpy(&h, &val, sizeof(half));
+                    kv_d[row][ib] = __half2float(h);
+                } else {
+                    dst_qs_u16[ib * 16u + (off - 1u)] = val;
+                }
+            }
+        }
+
+        // Same warp loaded row into kv_qs/kv_d, so a warp barrier suffices before reconstructing rotated K.
+        ggml_cuda_syncwarp();
+
+        const float pos_f = static_cast<float>(k_pos_seq[k_base + row]);
+
+#pragma unroll
+        for (int pg = 0; pg < 2; ++pg) {
+            const int ib0 = pg;
+            const int ib1 = 8 + pg;
+            const int q32_0 = kv_qs[row][ib0 * 8 + lane_q];
+            const int q32_1 = kv_qs[row][ib1 * 8 + lane_q];
+
+            const float kn_a  = pg == 0 ? kn0_0 : kn1_0;
+            const float kn_b  = pg == 0 ? kn0_1 : kn1_1;
+            const float ifreq = pg == 0 ? ifreq_0 : ifreq_1;
+
+            const float v0 = static_cast<float>(static_cast<int8_t>(q32_0 >> shift)) * kv_d[row][ib0] * kn_a;
+            const float v1 = static_cast<float>(static_cast<int8_t>(q32_1 >> shift)) * kv_d[row][ib1] * kn_b;
+
+            float theta = pos_f * ifreq;
+            if (use_yarn) {
+                const float theta_extrap = theta;
+                const float d0 = static_cast<float>(pg * 32 + int(tx));
+                const float y = (d0 - k_eq_v.corr_dim0) * inv_corr;
+                const float ramp_mix = (1.0f - fminf(1.0f, fmaxf(0.0f, y))) * k_eq_v.ext_factor;
+                theta = (k_eq_v.freq_scale * theta_extrap) * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
+            }
+
+            float sin_t, cos_t;
+            __sincosf(theta, &sin_t, &cos_t);
+            cos_t *= mscale;
+            sin_t *= mscale;
+
+            const float k0 = v0 * cos_t - v1 * sin_t;
+            const float k1 = v0 * sin_t + v1 * cos_t;
+
+            const float amax0 = warp_reduce_max<warp_size>(fabsf(k0));
+            const float amax1 = warp_reduce_max<warp_size>(fabsf(k1));
+
+            const float d_r0   = amax0 / 127.0f;
+            const float inv_d0 = amax0 > 0.0f ? 127.0f / amax0 : 0.0f;
+            const float d_r1   = amax1 / 127.0f;
+            const float inv_d1 = amax1 > 0.0f ? 127.0f / amax1 : 0.0f;
+
+            const uint32_t b0 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(k0 * inv_d0)));
+            const uint32_t b1 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(k1 * inv_d1)));
+
+            const uint32_t u01_0 = b0 | (ggml_cuda_shfl_xor(b0, 1, warp_size) << 8);
+            const uint32_t p0    = u01_0 | (ggml_cuda_shfl_xor(u01_0, 2, warp_size) << 16);
+
+            const uint32_t u01_1 = b1 | (ggml_cuda_shfl_xor(b1, 1, warp_size) << 8);
+            const uint32_t p1    = u01_1 | (ggml_cuda_shfl_xor(u01_1, 2, warp_size) << 16);
+
+            if ((tx & 3u) == 0u) {
+                k_rope_qs[row][pg * 8 + lane_q]       = static_cast<int>(p0);
+                k_rope_qs[row][(2 + pg) * 8 + lane_q] = static_cast<int>(p1);
+            }
+            if (tx == 0u) {
+                k_rope_d[row][pg]     = d_r0;
+                k_rope_d[row][2 + pg] = d_r1;
+            }
+        }
+    }
+}
+
 template <int ncols1, int ncols2, bool use_logit_softcap, bool use_k_eq_v>
 static __device__ __forceinline__ void flash_attn_tile_dp4a_d512_body(
         const float2 * __restrict__ Q_ptr,
@@ -118,8 +237,10 @@ static __device__ __forceinline__ void flash_attn_tile_dp4a_d512_body(
     constexpr int ncols     = ncols1 * ncols2;
     constexpr int nwarps    = fattn_tile_dp4a_d512_nwarps(ncols);
     constexpr int cpw       = ncols / nwarps;
+    constexpr bool q_in_regs = use_k_eq_v && (ncols <= 8);
     static_assert(ncols % nwarps == 0 && cpw >= 1, "bad ncols / nwarps");
     static_assert(ncols2 >= 2, "dp4a d512 kernel requires GQA ncols2 >= 2");
+    static_assert(!q_in_regs || cpw == 1, "q_in_regs requires cpw == 1");
 
     const int tx      = threadIdx.x;
     const int ty      = threadIdx.y;
@@ -135,13 +256,14 @@ static __device__ __forceinline__ void flash_attn_tile_dp4a_d512_body(
     const half       * maskh = mask_ptr ? mask_ptr + s33 * (sequence % ne33) + s32 * (head0 % ne32) : nullptr;
 
     // Padded row strides (+1) eliminate shared-memory bank conflicts across 32 threads.
-    __shared__ int   Q_qs [ncols][128];
-    __shared__ float Q_d  [ncols][16];
+    // For use_k_eq_v with ncols <= 8, Q stays in warp registers so total smem stays under 24 KiB (2 blocks/SM).
+    __shared__ fattn_d512_q_smem<q_in_regs, ncols> q_smem;
     __shared__ int   KV_qs[nbatch_fa][129];
     __shared__ float KV_d [nbatch_fa][17];
-    __shared__ float KQ   [ncols][nbatch_fa];
     __shared__ fattn_d512_k_eq_v_smem<use_k_eq_v> k_eq_v_smem;
 
+    int   Q_qs_r[4];
+    float Q_d_r [4];
     float VKQ[cpw][16];
     float KQ_max[cpw];
     float KQ_sum[cpw];
@@ -157,15 +279,18 @@ static __device__ __forceinline__ void flash_attn_tile_dp4a_d512_body(
 
     ggml_cuda_pdl_sync();
 
+    float kn0_0 = 0.0f, kn0_1 = 0.0f, kn1_0 = 0.0f, kn1_1 = 0.0f;
+    float ifreq_0 = 0.0f, ifreq_1 = 0.0f;
     if constexpr (use_k_eq_v) {
-        const int tid      = ty * warp_size + tx;
-        const int nthreads = nwarps * warp_size;
-        for (int i = tid; i < 128; i += nthreads) {
-            const int src_d = i < 64 ? i : (i + 192); // dims 0..63 and 256..319
-            k_eq_v_smem.k_norm_s[i] = k_eq_v.k_norm[src_d];
-            if (i < 64) {
-                k_eq_v_smem.inv_freq_s[i] = powf(k_eq_v.theta_scale, static_cast<float>(i));
-            }
+        kn0_0   = k_eq_v.k_norm[tx];
+        kn0_1   = k_eq_v.k_norm[256 + tx];
+        kn1_0   = k_eq_v.k_norm[32 + tx];
+        kn1_1   = k_eq_v.k_norm[288 + tx];
+        ifreq_0 = powf(k_eq_v.theta_scale, static_cast<float>(tx));
+        ifreq_1 = powf(k_eq_v.theta_scale, static_cast<float>(32 + tx));
+        if (k_eq_v.ext_factor == 0.0f) {
+            ifreq_0 *= k_eq_v.freq_scale;
+            ifreq_1 *= k_eq_v.freq_scale;
         }
     }
 
@@ -213,88 +338,36 @@ static __device__ __forceinline__ void flash_attn_tile_dp4a_d512_body(
             q8[2] = static_cast<int8_t>(__float2int_rn(v2 * inv_d));
             q8[3] = static_cast<int8_t>(__float2int_rn(v3 * inv_d));
 
-            Q_qs[jc][p * 32 + tx] = q32;
-            if ((tx & 7) == 0) {
-                Q_d[jc][p * 4 + (tx >> 3)] = d;
+            if constexpr (q_in_regs) {
+                Q_qs_r[p] = q32;
+                Q_d_r[p]  = d;
+            } else {
+                q_smem.Q_qs[jc][p * 32 + tx] = q32;
+                if ((tx & 7) == 0) {
+                    q_smem.Q_d[jc][p * 4 + (tx >> 3)] = d;
+                }
             }
         }
     }
 
-    __syncthreads();
+    if constexpr (!q_in_regs) {
+        __syncthreads();
+    }
 
     const int k_VKQ_max = KV_max_ptr ? KV_max_ptr[sequence * gridDim.x + blockIdx.x] : ne11;
     const int32_t * k_pos_seq = use_k_eq_v ? (k_eq_v.k_pos + int64_t(sequence) * k_eq_v.s_k_pos) : nullptr;
 
     for (int k_VKQ_0 = blockIdx.y * nbatch_fa; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y * nbatch_fa) {
-        // 1. Load 32 rows of K (or shared V when use_k_eq_v) into shared memory.
-        fattn_tile_dp4a_d512_load_kv<nwarps>(use_k_eq_v ? V_q8 : K_q8, use_k_eq_v ? s21 : s11, k_VKQ_0, KV_qs, KV_d);
-        __syncthreads();
-
-        // 1b. Reconstruct rotated K blocks (ib = 0, 1 paired with 8, 9) from V in shared memory.
+        // 1. Load 32 rows of K (or shared V + fused rotated K reconstruction when use_k_eq_v).
         if constexpr (use_k_eq_v) {
-#pragma unroll
-            for (int task = ty; task < nbatch_fa * 2; task += nwarps) {
-                const int row = task >> 1;
-                const int pg  = task & 1; // 0 -> dims 0..31 & 256..287; 1 -> dims 32..63 & 288..319
-                const int d0  = pg * 32 + tx;
-                const int ib0 = pg;
-                const int ib1 = 8 + pg;
-
-                const int shift = (tx & 3) * 8;
-                const int q32_0 = KV_qs[row][ib0 * 8 + (tx >> 2)];
-                const int q32_1 = KV_qs[row][ib1 * 8 + (tx >> 2)];
-
-                const float v0 = static_cast<float>(static_cast<int8_t>(q32_0 >> shift)) * KV_d[row][ib0] * k_eq_v_smem.k_norm_s[d0];
-                const float v1 = static_cast<float>(static_cast<int8_t>(q32_1 >> shift)) * KV_d[row][ib1] * k_eq_v_smem.k_norm_s[64 + d0];
-
-                const int32_t pos = k_pos_seq[k_VKQ_0 + row];
-                const float theta_extrap = static_cast<float>(pos) * k_eq_v_smem.inv_freq_s[d0];
-                float theta  = k_eq_v.freq_scale * theta_extrap;
-                float mscale = k_eq_v.attn_factor;
-                if (k_eq_v.ext_factor != 0.0f) {
-                    const float y = (static_cast<float>(d0) - k_eq_v.corr_dim0) / fmaxf(0.001f, k_eq_v.corr_dim1 - k_eq_v.corr_dim0);
-                    const float ramp_mix = (1.0f - fminf(1.0f, fmaxf(0.0f, y))) * k_eq_v.ext_factor;
-                    theta = theta * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
-                    mscale *= 1.0f + 0.1f * logf(1.0f / k_eq_v.freq_scale);
-                }
-
-                float sin_t, cos_t;
-                sincosf(theta, &sin_t, &cos_t);
-                cos_t *= mscale;
-                sin_t *= mscale;
-
-                const float k0 = v0 * cos_t - v1 * sin_t;
-                const float k1 = v0 * sin_t + v1 * cos_t;
-
-                const float amax0 = warp_reduce_max<warp_size>(fabsf(k0));
-                const float amax1 = warp_reduce_max<warp_size>(fabsf(k1));
-
-                const float d_r0   = amax0 / 127.0f;
-                const float inv_d0 = amax0 > 0.0f ? 127.0f / amax0 : 0.0f;
-                const float d_r1   = amax1 / 127.0f;
-                const float inv_d1 = amax1 > 0.0f ? 127.0f / amax1 : 0.0f;
-
-                const uint32_t b0 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(k0 * inv_d0)));
-                const uint32_t b1 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(k1 * inv_d1)));
-
-                // Pack 4 consecutive lanes into one int32 using 2 xor shuffles.
-                const uint32_t u01_0 = b0 | (ggml_cuda_shfl_xor(b0, 1, warp_size) << 8);
-                const uint32_t p0    = u01_0 | (ggml_cuda_shfl_xor(u01_0, 2, warp_size) << 16);
-
-                const uint32_t u01_1 = b1 | (ggml_cuda_shfl_xor(b1, 1, warp_size) << 8);
-                const uint32_t p1    = u01_1 | (ggml_cuda_shfl_xor(u01_1, 2, warp_size) << 16);
-
-                if ((tx & 3) == 0) {
-                    k_eq_v_smem.K_rope_qs[row][pg * 8 + (tx >> 2)]       = static_cast<int>(p0);
-                    k_eq_v_smem.K_rope_qs[row][(2 + pg) * 8 + (tx >> 2)] = static_cast<int>(p1);
-                }
-                if (tx == 0) {
-                    k_eq_v_smem.K_rope_d[row][pg]     = d_r0;
-                    k_eq_v_smem.K_rope_d[row][2 + pg] = d_r1;
-                }
-            }
-            __syncthreads();
+            fattn_tile_dp4a_d512_load_v_and_rope<nwarps>(
+                V_q8, s21, k_VKQ_0, k_pos_seq, k_eq_v,
+                kn0_0, kn0_1, kn1_0, kn1_1, ifreq_0, ifreq_1,
+                KV_qs, KV_d, k_eq_v_smem.K_rope_qs, k_eq_v_smem.K_rope_d);
+        } else {
+            fattn_tile_dp4a_d512_load_kv<nwarps>(K_q8, s11, k_VKQ_0, KV_qs, KV_d);
         }
+        __syncthreads();
 
         // 2. KQ = K @ Q via DP4A (16 blocks of 32 = 512 dims, no inner syncthreads).
         float KQ_acc[cpw];
@@ -329,20 +402,34 @@ static __device__ __forceinline__ void flash_attn_tile_dp4a_d512_body(
                     k_qs[i] = KV_qs[tx][ib * 8 + i];
                 }
             }
-#pragma unroll
-            for (int jc0 = 0; jc0 < cpw; ++jc0) {
-                const int   jc  = ty * cpw + jc0;
-                const float d_Q = Q_d[jc][ib];
+            if constexpr (q_in_regs) {
+                const int p = ib >> 2;
+                const int base_lane = (ib & 3) * 8;
+                const float d_Q = ggml_cuda_shfl(Q_d_r[p], base_lane, warp_size);
                 int sumi = 0;
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    sumi = ggml_cuda_dp4a(k_qs[i], Q_qs[jc][ib * 8 + i], sumi);
+                    const int q_val = ggml_cuda_shfl(Q_qs_r[p], base_lane + i, warp_size);
+                    sumi = ggml_cuda_dp4a(k_qs[i], q_val, sumi);
                 }
-                KQ_acc[jc0] += (d_K * d_Q) * static_cast<float>(sumi);
+                KQ_acc[0] += (d_K * d_Q) * static_cast<float>(sumi);
+            } else {
+#pragma unroll
+                for (int jc0 = 0; jc0 < cpw; ++jc0) {
+                    const int   jc  = ty * cpw + jc0;
+                    const float d_Q = q_smem.Q_d[jc][ib];
+                    int sumi = 0;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        sumi = ggml_cuda_dp4a(k_qs[i], q_smem.Q_qs[jc][ib * 8 + i], sumi);
+                    }
+                    KQ_acc[jc0] += (d_K * d_Q) * static_cast<float>(sumi);
+                }
             }
         }
 
         // 3. Softcap, mask, online softmax, and rescale VKQ.
+        float KQ_reg[cpw];
 #pragma unroll
         for (int jc0 = 0; jc0 < cpw; ++jc0) {
             const int jc = ty * cpw + jc0;
@@ -364,7 +451,7 @@ static __device__ __forceinline__ void flash_attn_tile_dp4a_d512_body(
 
             const float val = expf(KQ_acc[jc0] - KQ_max_new);
             KQ_sum[jc0] = KQ_sum[jc0] * KQ_max_scale + val;
-            KQ[jc][tx]  = val;
+            KQ_reg[jc0] = val;
 
 #pragma unroll
             for (int i = 0; i < 16; ++i) {
@@ -372,10 +459,9 @@ static __device__ __forceinline__ void flash_attn_tile_dp4a_d512_body(
             }
         }
 
-        __syncthreads();
-
         // 4. Load 32 rows of V into shared memory (already resident when use_k_eq_v).
         if constexpr (!use_k_eq_v) {
+            __syncthreads();
             fattn_tile_dp4a_d512_load_kv<nwarps>(V_q8, s21, k_VKQ_0, KV_qs, KV_d);
             __syncthreads();
         }
@@ -386,7 +472,7 @@ static __device__ __forceinline__ void flash_attn_tile_dp4a_d512_body(
             float kq_w[cpw];
 #pragma unroll
             for (int jc0 = 0; jc0 < cpw; ++jc0) {
-                kq_w[jc0] = KQ[ty * cpw + jc0][k];
+                kq_w[jc0] = ggml_cuda_shfl(KQ_reg[jc0], k, warp_size);
             }
 
 #pragma unroll
