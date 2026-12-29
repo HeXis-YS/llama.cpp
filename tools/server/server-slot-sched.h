@@ -35,12 +35,14 @@ struct server_prompt {
     // the disk cache keeps a checkpoint there, other prompts with the same system prompt can use it
     int32_t n_system = -1;
     int32_t last_user_pos = -1;
+    int32_t last_user_end = -1;
 
     void clear() {
         tokens.clear();
         checkpoints.clear();
         n_system = -1;
         last_user_pos = -1;
+        last_user_end = -1;
     }
 
     int n_tokens() const {
@@ -54,6 +56,7 @@ struct server_prompt {
             lora,
             n_system,
             last_user_pos,
+            last_user_end,
         };
     }
 
@@ -236,6 +239,9 @@ struct server_slot_plan {
 // decides only, the caller applies the plan
 struct server_slot_sched {
     float slot_prompt_similarity = 0.0f;
+
+    // another conversation takes the slot: its state is saved only if at least this many tokens would be lost
+    int32_t n_save_min = 256;
 
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
