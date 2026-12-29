@@ -2357,6 +2357,21 @@ extern "C" {
             struct ggml_tensor * bias_idxs),
             "use ggml_flash_attn_ext_set_bias instead");
 
+    // On-the-fly K reconstruction from a shared V cache (k_eq_v):
+    // dims [0, n_rot_pairs) pair with [D/2, D/2 + n_rot_pairs) using NEOX RoPE after k_norm;
+    // remaining dims fold k_norm into Q without rotation.
+    GGML_API void ggml_flash_attn_ext_set_k_eq_v_rope(
+            struct ggml_tensor * a,
+            struct ggml_tensor * k_norm,
+            struct ggml_tensor * k_pos,
+            int32_t              n_rot_pairs,
+            float                freq_base,
+            float                freq_scale,
+            float                ext_factor,
+            float                attn_factor,
+            float                corr_dim0,
+            float                corr_dim1);
+
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
             struct ggml_context * ctx,

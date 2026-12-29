@@ -309,40 +309,56 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
 
         // self-attention
         if (hparams.has_kv(il)) {
-            ggml_tensor * Kcur;
-            ggml_tensor * Vcur;
-            if (qkv_fused) {
-                const int64_t q_dim = n_embd_head * n_head;
-                const int64_t k_dim = n_embd_head * n_head_kv;
-                const int64_t v_dim = n_embd_head * n_head_kv;
-                const size_t  esize = ggml_element_size(qkv_fused);
-                Kcur = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv_fused, k_dim, n_tokens, qkv_fused->nb[1], q_dim * esize));
-                Vcur = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv_fused, v_dim, n_tokens, qkv_fused->nb[1], (q_dim + k_dim) * esize));
+            const bool is_k_eq_v = !hparams.is_swa(il) && !qkv_fused && model.layers[il].wv == nullptr &&
+                    inp_attn->is_k_eq_v(il);
+            if (is_k_eq_v) {
+                ggml_tensor * Vcur = build_lora_mm(model.layers[il].wk, cur);
+                cb(Vcur, "Vcur", il);
+
+                Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+                Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
+                cb(Vcur, "Vcur_normed", il);
+
+                // store unrotated V in the single cache slot; K is reconstructed on the fly in FlashAttention
+                cur = build_attn(inp_attn, model.layers[il].wo,
+                        nullptr, Qcur, Vcur, nullptr, nullptr, nullptr, nullptr,
+                        hparams.f_attention_scale, il);
             } else {
-                Kcur = build_lora_mm(model.layers[il].wk, cur);
-                Vcur = model.layers[il].wv
-                       ? build_lora_mm(model.layers[il].wv, cur)
-                       : Kcur; // if v_proj is not present, use Kcur as Vcur
+                ggml_tensor * Kcur;
+                ggml_tensor * Vcur;
+                if (qkv_fused) {
+                    const int64_t q_dim = n_embd_head * n_head;
+                    const int64_t k_dim = n_embd_head * n_head_kv;
+                    const int64_t v_dim = n_embd_head * n_head_kv;
+                    const size_t  esize = ggml_element_size(qkv_fused);
+                    Kcur = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv_fused, k_dim, n_tokens, qkv_fused->nb[1], q_dim * esize));
+                    Vcur = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv_fused, v_dim, n_tokens, qkv_fused->nb[1], (q_dim + k_dim) * esize));
+                } else {
+                    Kcur = build_lora_mm(model.layers[il].wk, cur);
+                    Vcur = model.layers[il].wv
+                           ? build_lora_mm(model.layers[il].wv, cur)
+                           : Kcur; // if v_proj is not present, use Kcur as Vcur
+                }
+                cb(Kcur, "Kcur", il);
+                cb(Vcur, "Vcur", il);
+
+                Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+                Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+
+                Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
+                Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
+
+                cb(Kcur, "Kcur_normed", il);
+                cb(Vcur, "Vcur_normed", il);
+
+                Kcur = build_rope(Kcur, inp_pos, il);
+
+                cb(Kcur, "Kcur_pos", il);
+
+                cur = build_attn(inp_attn, model.layers[il].wo,
+                        nullptr, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr,
+                        hparams.f_attention_scale, il);
             }
-            cb(Kcur, "Kcur", il);
-            cb(Vcur, "Vcur", il);
-
-            Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
-            Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
-
-            Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
-            Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
-
-            cb(Kcur, "Kcur_normed", il);
-            cb(Vcur, "Vcur_normed", il);
-
-            Kcur = build_rope(Kcur, inp_pos, il);
-
-            cb(Kcur, "Kcur_pos", il);
-
-            cur = build_attn(inp_attn, model.layers[il].wo,
-                    nullptr, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr,
-                    hparams.f_attention_scale, il);
         } else {
             // reuse KV cache of earlier layers
             cur = build_attn(inp_attn,

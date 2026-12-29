@@ -815,6 +815,13 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
+    if (ggml_flash_attn_ext_has_k_eq_v_rope(dst)) {
+        const int cc = ggml_cuda_info().devices[device].cc;
+        return ggml_cuda_flash_attn_ext_tile_can_use_dp4a_d512(cc, dst)
+            ? BEST_FATTN_KERNEL_TILE
+            : BEST_FATTN_KERNEL_NONE;
+    }
+
     // with kv_rows the kernel iterates over the mask columns
     const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
 
@@ -1064,10 +1071,12 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     bool need_f16_V = false;
 
     switch (kernel) {
-        case BEST_FATTN_KERNEL_TILE:
-            need_f16_K = !ggml_cuda_flash_attn_ext_tile_can_use_quant(ggml_cuda_info().devices[device].cc, dst);
+        case BEST_FATTN_KERNEL_TILE: {
+            const int cc = ggml_cuda_info().devices[device].cc;
+            need_f16_K = !ggml_cuda_flash_attn_ext_tile_can_use_quant(cc, dst) &&
+                         !ggml_cuda_flash_attn_ext_tile_can_use_dp4a_d512(cc, dst);
             need_f16_V = need_f16_K;
-            break;
+        } break;
         case BEST_FATTN_KERNEL_MMA_F16:
             need_f16_K = true;
             need_f16_V = true;

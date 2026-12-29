@@ -18,6 +18,80 @@ static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
 }
 
+static bool can_use_k_eq_v_single_cache(
+        const llama_model & model,
+        const llama_hparams & hparams,
+        ggml_type type_k,
+        ggml_type type_v,
+        bool v_trans,
+        bool offload,
+        uint32_t il,
+        ggml_backend_dev_t dev) {
+    if (model.arch != LLM_ARCH_GEMMA4 || !offload || v_trans || !dev) {
+        return false;
+    }
+    if (type_k != GGML_TYPE_Q8_0 || type_v != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    if (hparams.is_swa(il) || hparams.f_max_alibi_bias != 0.0f) {
+        return false;
+    }
+    if (hparams.n_embd_head_k(il) != 512 || hparams.n_embd_head_v(il) != 512) {
+        return false;
+    }
+    if (hparams.n_rot(il) != 512 || hparams.rope_type != LLAMA_ROPE_TYPE_NEOX) {
+        return false;
+    }
+    const uint32_t n_head    = hparams.n_head(il);
+    const uint32_t n_head_kv = hparams.n_head_kv(il);
+    if (n_head_kv == 0 || n_head % n_head_kv != 0 || (n_head / n_head_kv) % 2 != 0) {
+        return false;
+    }
+    const auto & ml = model.layers[il];
+    if (ml.wqkv != nullptr || ml.wv != nullptr || ml.attn_k_norm == nullptr || ml.rope_freqs == nullptr) {
+        return false;
+    }
+    if (ml.attn_k_norm->type != GGML_TYPE_F32 || ml.rope_freqs->type != GGML_TYPE_F32 || ml.rope_freqs->ne[0] != 256) {
+        return false;
+    }
+
+    // Verify Gemma 4 proportional RoPE pattern: [1.0f]*64 + [>=1e20f]*192.
+    if (ml.rope_freqs->buffer != nullptr) {
+        float freqs[256];
+        ggml_backend_tensor_get(ml.rope_freqs, freqs, 0, sizeof(freqs));
+        for (int i = 0; i < 64; ++i) {
+            if (fabsf(freqs[i] - 1.0f) > 1e-5f) {
+                return false;
+            }
+        }
+        for (int i = 64; i < 256; ++i) {
+            if (freqs[i] < 1e20f) {
+                return false;
+            }
+        }
+    }
+
+    const size_t ctx_size = 16 * ggml_tensor_overhead();
+    std::vector<uint8_t> buf(ctx_size);
+    ggml_init_params params = { ctx_size, buf.data(), true };
+    ggml_context * pctx = ggml_init(params);
+    if (!pctx) {
+        return false;
+    }
+
+    ggml_tensor * q      = ggml_new_tensor_4d(pctx, GGML_TYPE_F32,  512, 1,   n_head,    1);
+    ggml_tensor * kv     = ggml_new_tensor_4d(pctx, GGML_TYPE_Q8_0, 512, 256, n_head_kv, 1);
+    ggml_tensor * mask   = ggml_new_tensor_4d(pctx, GGML_TYPE_F16,  256, 1,   1,         1);
+    ggml_tensor * k_norm = ggml_new_tensor_1d(pctx, GGML_TYPE_F32,  512);
+    ggml_tensor * k_pos  = ggml_new_tensor_2d(pctx, GGML_TYPE_I32,  256, 1);
+    ggml_tensor * fa     = ggml_flash_attn_ext(pctx, q, kv, kv, mask, 1.0f, 0.0f, 0.0f);
+    ggml_flash_attn_ext_set_k_eq_v_rope(fa, k_norm, k_pos, 64, 1000000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+
+    const bool supported = ggml_backend_dev_supports_op(dev, fa);
+    ggml_free(pctx);
+    return supported;
+}
+
 // orthonormal Walsh-Hadamard rotation matrix
 // note: res^2 == I
 static void ggml_gen_hadamard(ggml_tensor * tensor) {
@@ -180,7 +254,7 @@ llama_kv_cache::llama_kv_cache(
                 const auto & layer_share = other->layers[other->map_layer_ids[il_share]];
 
                 LLAMA_LOG_WARN("%s: layer %3d: sharing with layer %d. k = %p, v = %p\n", __func__, il, il_share,
-                        layer_share.k->data, layer_share.v->data);
+                        layer_share.k->data, layer_share.v ? layer_share.v->data : nullptr);
 
                 map_layer_ids[il] = layers.size();
 
@@ -211,10 +285,11 @@ llama_kv_cache::llama_kv_cache(
 
         const char * dev_name = "CPU";
 
+        ggml_backend_dev_t dev = nullptr;
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
 
         if (offload) {
-            auto * dev = model.dev_layer(il);
+            dev = model.dev_layer(il);
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
@@ -227,8 +302,13 @@ llama_kv_cache::llama_kv_cache(
             throw std::runtime_error("failed to create ggml context for kv cache");
         }
 
+        const bool is_k_eq_v = !is_mla && can_use_k_eq_v_single_cache(model, hparams, type_k, type_v, v_trans, offload, il, dev);
+        if (is_k_eq_v) {
+            LLAMA_LOG_INFO("%s: layer %3d: k_eq_v single V cache enabled (on-the-fly K RoPE)\n", __func__, il);
+        }
+
         const bool has_k = true;
-        const bool has_v = !is_mla;
+        const bool has_v = !is_mla && !is_k_eq_v;
 
         ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
@@ -246,7 +326,8 @@ llama_kv_cache::llama_kv_cache(
 
         map_layer_ids[il] = layers.size();
 
-        layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
+        layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream,
+                nullptr, nullptr, is_k_eq_v, is_k_eq_v ? model.layers[il].attn_k_norm : nullptr });
     }
 
     if (reuse) {
@@ -1281,7 +1362,12 @@ ggml_type llama_kv_cache::type_k() const {
 }
 
 ggml_type llama_kv_cache::type_v() const {
-    return layers[0].v->type;
+    for (const auto & layer : layers) {
+        if (layer.v) {
+            return layer.v->type;
+        }
+    }
+    return layers[0].k->type;
 }
 
 std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
@@ -1445,6 +1531,10 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
     const int32_t ikv = map_layer_ids.at(il);
 
+    if (layers[ikv].is_k_eq_v) {
+        return get_k(ctx, il, n_kv, sinfo);
+    }
+
     auto * v = layers[ikv].v;
 
     const uint64_t kv_size      = get_size();
@@ -1494,6 +1584,28 @@ ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
     return layers[ikv].v_scale;
 }
 
+bool llama_kv_cache::is_k_eq_v(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return false;
+    }
+    return layers[it->second].is_k_eq_v;
+}
+
+bool llama_kv_cache::has_any_k_eq_v() const {
+    for (const auto & layer : layers) {
+        if (layer.is_k_eq_v) {
+            return true;
+        }
+    }
+    return false;
+}
+
+ggml_tensor * llama_kv_cache::get_k_norm(int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+    return layers[ikv].k_norm;
+}
+
 ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
     GGML_UNUSED(sinfo);
 
@@ -1533,6 +1645,7 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
     GGML_UNUSED(sinfo);
 
     const int32_t ikv = map_layer_ids.at(il);
+    GGML_ASSERT(!layers[ikv].is_k_eq_v);
 
     auto * v = layers[ikv].v;
 
@@ -1613,6 +1726,19 @@ ggml_tensor * llama_kv_cache::build_input_v_idxs(ggml_context * ctx, const llama
     return v_idxs;
 }
 
+ggml_tensor * llama_kv_cache::build_input_k_pos(ggml_context * ctx, uint32_t n_kv, const slot_info & sinfo) const {
+    if (!has_any_k_eq_v()) {
+        return nullptr;
+    }
+
+    const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
+    ggml_tensor * k_pos = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, ns);
+    ggml_set_input(k_pos);
+    ggml_set_name(k_pos, "attn_inp_k_pos");
+
+    return k_pos;
+}
+
 std::vector<ggml_tensor *> llama_kv_cache::get_k_rot() const {
     std::vector<ggml_tensor *> res(hparams.n_layer_all, nullptr);
     for (const auto & [il, idx] : map_layer_ids) {
@@ -1674,6 +1800,21 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
                     data[s*sinfo.size()*n_embd_v_gqa + i*n_embd_v_gqa + j] = offs + j*kv_size + sinfo.idxs[s][i];
                 }
             }
+        }
+    }
+}
+
+void llama_kv_cache::set_input_k_pos(ggml_tensor * dst, uint32_t n_kv, const slot_info & sinfo) const {
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+
+    const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
+    GGML_ASSERT(dst->ne[0] == (int64_t) n_kv && dst->ne[1] == (int64_t) ns);
+
+    int32_t * data = (int32_t *) dst->data;
+    for (uint32_t s = 0; s < ns; ++s) {
+        const auto & cells = v_cells[sinfo.s0 + s];
+        for (uint32_t i = 0; i < n_kv; ++i) {
+            data[s*n_kv + i] = cells.is_empty(i) ? 0 : cells.pos_get(i);
         }
     }
 }
@@ -2371,7 +2512,8 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
 
-        if (!hparams.has_rope(il)) {
+        // k_eq_v stores unrotated V and applies RoPE on the fly using cell positions
+        if (!hparams.has_rope(il) || layer.is_k_eq_v) {
             continue;
         }
 
@@ -3243,6 +3385,18 @@ ggml_tensor * llama_kv_cache_context::get_v_scale(int32_t il) const {
     return kv->get_v_scale(il);
 }
 
+bool llama_kv_cache_context::is_k_eq_v(int32_t il) const {
+    return kv->is_k_eq_v(il);
+}
+
+bool llama_kv_cache_context::has_any_k_eq_v() const {
+    return kv->has_any_k_eq_v();
+}
+
+ggml_tensor * llama_kv_cache_context::get_k_norm(int32_t il) const {
+    return kv->get_k_norm(il);
+}
+
 ggml_tensor * llama_kv_cache_context::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const {
     return kv->cpy_k(ctx, k_cur, k_idxs, il, sinfos[i_cur]);
 }
@@ -3257,6 +3411,10 @@ ggml_tensor * llama_kv_cache_context::build_input_k_idxs(ggml_context * ctx, con
 
 ggml_tensor * llama_kv_cache_context::build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
     return kv->build_input_v_idxs(ctx, ubatch);
+}
+
+ggml_tensor * llama_kv_cache_context::build_input_k_pos(ggml_context * ctx) const {
+    return kv->build_input_k_pos(ctx, n_kv, sinfos[i_cur]);
 }
 
 std::vector<ggml_tensor *> llama_kv_cache_context::get_k_rot() const {
@@ -3277,6 +3435,10 @@ void llama_kv_cache_context::set_input_k_idxs(ggml_tensor * dst, const llama_uba
 
 void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     kv->set_input_v_idxs(dst, ubatch, sinfos[i_cur]);
+}
+
+void llama_kv_cache_context::set_input_k_pos(ggml_tensor * dst) const {
+    kv->set_input_k_pos(dst, n_kv, sinfos[i_cur]);
 }
 
 void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {

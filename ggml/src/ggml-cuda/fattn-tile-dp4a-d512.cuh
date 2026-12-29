@@ -12,13 +12,44 @@
 // specialized for DKQ == 512, DV == 512, Q8_0 K/V cache, and GQA (ncols2 >= 2).
 // Q is quantized to symmetric q8_0 in shared memory so ncols=32 fits in 48 KiB
 // and K @ Q runs on __dp4a instead of FP32 software dequantization.
+// When use_k_eq_v is true, a single Q8_0 V cache is loaded once per tile:
+// - unrotated dims (ib = 2..7, 10..15) fold attn_k_norm into Q and reuse V directly
+// - rotated dims (ib = 0, 1 paired with 8, 9) apply attn_k_norm + NEOX RoPE on the fly
+
+struct fattn_d512_k_eq_v_rope {
+    const float   * k_norm;
+    const int32_t * k_pos;
+    int32_t         s_k_pos;
+    float           theta_scale;
+    float           freq_scale;
+    float           ext_factor;
+    float           attn_factor;
+    float           corr_dim0;
+    float           corr_dim1;
+};
+
+template <bool use_k_eq_v>
+struct fattn_d512_k_eq_v_smem {
+    int   K_rope_qs[1][1];
+    float K_rope_d [1][1];
+    float k_norm_s [1];
+    float inv_freq_s[1];
+};
+
+template <>
+struct fattn_d512_k_eq_v_smem<true> {
+    int   K_rope_qs[32][33]; // 4 blocks (ib = 0, 1, 8, 9) * 8 int32 + 1 pad
+    float K_rope_d [32][5];  // 4 blocks + 1 pad
+    float k_norm_s [128];    // dims 0..63 and 256..319
+    float inv_freq_s[64];    // powf(theta_scale, d0) for d0 = 0..63
+};
 
 static constexpr __host__ __device__ int fattn_tile_dp4a_d512_nwarps(const int ncols) {
     return ncols <= 8 ? ncols : (ncols == 16 ? 8 : 16);
 }
 
-static constexpr __host__ __device__ int fattn_tile_dp4a_d512_occupancy(const int ncols) {
-    return ncols == 32 ? 1 : 2;
+static constexpr __host__ __device__ int fattn_tile_dp4a_d512_occupancy(const int ncols, const bool use_k_eq_v = false) {
+    return (use_k_eq_v || ncols == 32) ? 1 : 2;
 }
 
 template <int nwarps>
@@ -59,36 +90,28 @@ static __device__ __forceinline__ void fattn_tile_dp4a_d512_load_kv(
     }
 }
 
-template <int ncols1, int ncols2, bool use_logit_softcap>
-__launch_bounds__(fattn_tile_dp4a_d512_nwarps(ncols1 * ncols2) * 32, fattn_tile_dp4a_d512_occupancy(ncols1 * ncols2))
-static __global__ void flash_attn_tile_dp4a_d512(
+template <int ncols1, int ncols2, bool use_logit_softcap, bool use_k_eq_v>
+static __device__ __forceinline__ void flash_attn_tile_dp4a_d512_body(
         const float2 * __restrict__ Q_ptr,
         const char   * __restrict__ K_ptr,
         const char   * __restrict__ V_ptr,
         const half   * __restrict__ mask_ptr,
         const float  * __restrict__ sinks_ptr,
         const int    * __restrict__ KV_max_ptr,
-        const int    * __restrict__ KV_rows_ptr,
         float        * __restrict__ dst_ptr,
         float2       * __restrict__ dst_meta_ptr,
         const float scale,
-        const float max_bias,
-        const float m0,
-        const float m1,
-        const uint32_t n_head_log2,
         const float logit_softcap,
-        const int32_t ne00, const uint3   ne01, const int32_t ne02, const int32_t ne03,
-                            const int32_t s01,  const int32_t s02,  const int32_t s03,
-        const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
-                            const int32_t s11,  const int32_t s12,  const int64_t s13,
-                            const int32_t s21,  const int32_t s22,  const int64_t s23,
-                            const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t s31,  const int64_t s32,  const int64_t s33,
-        const fattn_bias_indexed bias) {
+        const uint3   ne01, const int32_t ne02,
+        const int32_t s01,  const int32_t s02,  const int32_t s03,
+        const int32_t ne11, const int32_t ne12,
+        const int32_t s11,  const int32_t s12,  const int64_t s13,
+        const int32_t s21,  const int32_t s22,  const int64_t s23,
+        const int32_t ne32, const int32_t ne33,
+        const int32_t s31,  const int64_t s32,  const int64_t s33,
+        const fattn_d512_k_eq_v_rope k_eq_v) {
 #if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && \
     defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A && __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
-    GGML_UNUSED_VARS(KV_rows_ptr, max_bias, m0, m1, n_head_log2, ne00, ne03, ne10, ne13, ne31, bias);
-
     constexpr int DV        = 512;
     constexpr int warp_size = 32;
     constexpr int nbatch_fa = 32;
@@ -117,6 +140,7 @@ static __global__ void flash_attn_tile_dp4a_d512(
     __shared__ int   KV_qs[nbatch_fa][129];
     __shared__ float KV_d [nbatch_fa][17];
     __shared__ float KQ   [ncols][nbatch_fa];
+    __shared__ fattn_d512_k_eq_v_smem<use_k_eq_v> k_eq_v_smem;
 
     float VKQ[cpw][16];
     float KQ_max[cpw];
@@ -133,6 +157,18 @@ static __global__ void flash_attn_tile_dp4a_d512(
 
     ggml_cuda_pdl_sync();
 
+    if constexpr (use_k_eq_v) {
+        const int tid      = ty * warp_size + tx;
+        const int nthreads = nwarps * warp_size;
+        for (int i = tid; i < 128; i += nthreads) {
+            const int src_d = i < 64 ? i : (i + 192); // dims 0..63 and 256..319
+            k_eq_v_smem.k_norm_s[i] = k_eq_v.k_norm[src_d];
+            if (i < 64) {
+                k_eq_v_smem.inv_freq_s[i] = powf(k_eq_v.theta_scale, static_cast<float>(i));
+            }
+        }
+    }
+
     // Load Q and quantize each 32-element block to symmetric q8_0.
 #pragma unroll
     for (int jc0 = 0; jc0 < cpw; ++jc0) {
@@ -145,10 +181,22 @@ static __global__ void flash_attn_tile_dp4a_d512(
         for (int p = 0; p < 4; ++p) {
             const float2 q01 = Q_col[p * 64 + tx * 2 + 0];
             const float2 q23 = Q_col[p * 64 + tx * 2 + 1];
-            const float v0 = q01.x * scale;
-            const float v1 = q01.y * scale;
-            const float v2 = q23.x * scale;
-            const float v3 = q23.y * scale;
+            float v0 = q01.x * scale;
+            float v1 = q01.y * scale;
+            float v2 = q23.x * scale;
+            float v3 = q23.y * scale;
+
+            if constexpr (use_k_eq_v) {
+                const int ib = p * 4 + (tx >> 3);
+                // Fold k_norm into Q for unrotated blocks (ib = 2..7 and 10..15).
+                if ((ib & 7) >= 2) {
+                    const int d = p * 128 + tx * 4;
+                    v0 *= k_eq_v.k_norm[d + 0];
+                    v1 *= k_eq_v.k_norm[d + 1];
+                    v2 *= k_eq_v.k_norm[d + 2];
+                    v3 *= k_eq_v.k_norm[d + 3];
+                }
+            }
 
             float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
             amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 4, warp_size));
@@ -175,11 +223,78 @@ static __global__ void flash_attn_tile_dp4a_d512(
     __syncthreads();
 
     const int k_VKQ_max = KV_max_ptr ? KV_max_ptr[sequence * gridDim.x + blockIdx.x] : ne11;
+    const int32_t * k_pos_seq = use_k_eq_v ? (k_eq_v.k_pos + int64_t(sequence) * k_eq_v.s_k_pos) : nullptr;
 
     for (int k_VKQ_0 = blockIdx.y * nbatch_fa; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y * nbatch_fa) {
-        // 1. Load 32 rows of K into shared memory.
-        fattn_tile_dp4a_d512_load_kv<nwarps>(K_q8, s11, k_VKQ_0, KV_qs, KV_d);
+        // 1. Load 32 rows of K (or shared V when use_k_eq_v) into shared memory.
+        fattn_tile_dp4a_d512_load_kv<nwarps>(use_k_eq_v ? V_q8 : K_q8, use_k_eq_v ? s21 : s11, k_VKQ_0, KV_qs, KV_d);
         __syncthreads();
+
+        // 1b. Reconstruct rotated K blocks (ib = 0, 1 paired with 8, 9) from V in shared memory.
+        if constexpr (use_k_eq_v) {
+#pragma unroll
+            for (int task = ty; task < nbatch_fa * 2; task += nwarps) {
+                const int row = task >> 1;
+                const int pg  = task & 1; // 0 -> dims 0..31 & 256..287; 1 -> dims 32..63 & 288..319
+                const int d0  = pg * 32 + tx;
+                const int ib0 = pg;
+                const int ib1 = 8 + pg;
+
+                const int shift = (tx & 3) * 8;
+                const int q32_0 = KV_qs[row][ib0 * 8 + (tx >> 2)];
+                const int q32_1 = KV_qs[row][ib1 * 8 + (tx >> 2)];
+
+                const float v0 = static_cast<float>(static_cast<int8_t>(q32_0 >> shift)) * KV_d[row][ib0] * k_eq_v_smem.k_norm_s[d0];
+                const float v1 = static_cast<float>(static_cast<int8_t>(q32_1 >> shift)) * KV_d[row][ib1] * k_eq_v_smem.k_norm_s[64 + d0];
+
+                const int32_t pos = k_pos_seq[k_VKQ_0 + row];
+                const float theta_extrap = static_cast<float>(pos) * k_eq_v_smem.inv_freq_s[d0];
+                float theta  = k_eq_v.freq_scale * theta_extrap;
+                float mscale = k_eq_v.attn_factor;
+                if (k_eq_v.ext_factor != 0.0f) {
+                    const float y = (static_cast<float>(d0) - k_eq_v.corr_dim0) / fmaxf(0.001f, k_eq_v.corr_dim1 - k_eq_v.corr_dim0);
+                    const float ramp_mix = (1.0f - fminf(1.0f, fmaxf(0.0f, y))) * k_eq_v.ext_factor;
+                    theta = theta * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
+                    mscale *= 1.0f + 0.1f * logf(1.0f / k_eq_v.freq_scale);
+                }
+
+                float sin_t, cos_t;
+                sincosf(theta, &sin_t, &cos_t);
+                cos_t *= mscale;
+                sin_t *= mscale;
+
+                const float k0 = v0 * cos_t - v1 * sin_t;
+                const float k1 = v0 * sin_t + v1 * cos_t;
+
+                const float amax0 = warp_reduce_max<warp_size>(fabsf(k0));
+                const float amax1 = warp_reduce_max<warp_size>(fabsf(k1));
+
+                const float d_r0   = amax0 / 127.0f;
+                const float inv_d0 = amax0 > 0.0f ? 127.0f / amax0 : 0.0f;
+                const float d_r1   = amax1 / 127.0f;
+                const float inv_d1 = amax1 > 0.0f ? 127.0f / amax1 : 0.0f;
+
+                const uint32_t b0 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(k0 * inv_d0)));
+                const uint32_t b1 = static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(k1 * inv_d1)));
+
+                // Pack 4 consecutive lanes into one int32 using 2 xor shuffles.
+                const uint32_t u01_0 = b0 | (ggml_cuda_shfl_xor(b0, 1, warp_size) << 8);
+                const uint32_t p0    = u01_0 | (ggml_cuda_shfl_xor(u01_0, 2, warp_size) << 16);
+
+                const uint32_t u01_1 = b1 | (ggml_cuda_shfl_xor(b1, 1, warp_size) << 8);
+                const uint32_t p1    = u01_1 | (ggml_cuda_shfl_xor(u01_1, 2, warp_size) << 16);
+
+                if ((tx & 3) == 0) {
+                    k_eq_v_smem.K_rope_qs[row][pg * 8 + (tx >> 2)]       = static_cast<int>(p0);
+                    k_eq_v_smem.K_rope_qs[row][(2 + pg) * 8 + (tx >> 2)] = static_cast<int>(p1);
+                }
+                if (tx == 0) {
+                    k_eq_v_smem.K_rope_d[row][pg]     = d_r0;
+                    k_eq_v_smem.K_rope_d[row][2 + pg] = d_r1;
+                }
+            }
+            __syncthreads();
+        }
 
         // 2. KQ = K @ Q via DP4A (16 blocks of 32 = 512 dims, no inner syncthreads).
         float KQ_acc[cpw];
@@ -190,11 +305,29 @@ static __global__ void flash_attn_tile_dp4a_d512(
 
 #pragma unroll 2
         for (int ib = 0; ib < 16; ++ib) {
-            const float d_K = KV_d[tx][ib];
+            float d_K;
             int k_qs[8];
+            if constexpr (use_k_eq_v) {
+                if ((ib & 7) < 2) {
+                    const int rb = ib < 2 ? ib : (ib - 6); // 0->0, 1->1, 8->2, 9->3
+                    d_K = k_eq_v_smem.K_rope_d[tx][rb];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                k_qs[i] = KV_qs[tx][ib * 8 + i];
+                    for (int i = 0; i < 8; ++i) {
+                        k_qs[i] = k_eq_v_smem.K_rope_qs[tx][rb * 8 + i];
+                    }
+                } else {
+                    d_K = KV_d[tx][ib];
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        k_qs[i] = KV_qs[tx][ib * 8 + i];
+                    }
+                }
+            } else {
+                d_K = KV_d[tx][ib];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    k_qs[i] = KV_qs[tx][ib * 8 + i];
+                }
             }
 #pragma unroll
             for (int jc0 = 0; jc0 < cpw; ++jc0) {
@@ -241,9 +374,11 @@ static __global__ void flash_attn_tile_dp4a_d512(
 
         __syncthreads();
 
-        // 4. Load 32 rows of V into shared memory.
-        fattn_tile_dp4a_d512_load_kv<nwarps>(V_q8, s21, k_VKQ_0, KV_qs, KV_d);
-        __syncthreads();
+        // 4. Load 32 rows of V into shared memory (already resident when use_k_eq_v).
+        if constexpr (!use_k_eq_v) {
+            fattn_tile_dp4a_d512_load_kv<nwarps>(V_q8, s21, k_VKQ_0, KV_qs, KV_d);
+            __syncthreads();
+        }
 
         // 5. VKQ += V @ KQ in exact FP32.
 #pragma unroll 4
@@ -331,104 +466,295 @@ static __global__ void flash_attn_tile_dp4a_d512(
         }
     }
 #else
-    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
-        max_bias, m0, m1, n_head_log2, logit_softcap,
-        ne00, ne01, ne02, ne03,
-              s01,  s02,  s03,
-        ne10, ne11, ne12, ne13,
-              s11,  s12,  s13,
-              s21,  s22,  s23,
-              ne31, ne32, ne33,
-              s31,  s32,  s33, bias);
+    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr, scale,
+        logit_softcap, ne01, ne02, s01, s02, s03, ne11, ne12, s11, s12, s13, s21, s22, s23,
+        ne32, ne33, s31, s32, s33, k_eq_v);
     NO_DEVICE_CODE;
 #endif
 }
 
-template <int ncols2, bool use_logit_softcap>
-static void launch_fattn_tile_dp4a_d512_switch_ncols1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * Q = dst->src[0];
+template <int ncols1, int ncols2, bool use_logit_softcap>
+__launch_bounds__(fattn_tile_dp4a_d512_nwarps(ncols1 * ncols2) * 32, fattn_tile_dp4a_d512_occupancy(ncols1 * ncols2, false))
+static __global__ void flash_attn_tile_dp4a_d512(
+        const float2 * __restrict__ Q_ptr,
+        const char   * __restrict__ K_ptr,
+        const char   * __restrict__ V_ptr,
+        const half   * __restrict__ mask_ptr,
+        const float  * __restrict__ sinks_ptr,
+        const int    * __restrict__ KV_max_ptr,
+        const int    * __restrict__ KV_rows_ptr,
+        float        * __restrict__ dst_ptr,
+        float2       * __restrict__ dst_meta_ptr,
+        const float scale,
+        const float max_bias,
+        const float m0,
+        const float m1,
+        const uint32_t n_head_log2,
+        const float logit_softcap,
+        const int32_t ne00, const uint3   ne01, const int32_t ne02, const int32_t ne03,
+                            const int32_t s01,  const int32_t s02,  const int32_t s03,
+        const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
+                            const int32_t s11,  const int32_t s12,  const int64_t s13,
+                            const int32_t s21,  const int32_t s22,  const int64_t s23,
+                            const int32_t ne31, const int32_t ne32, const int32_t ne33,
+                            const int32_t s31,  const int64_t s32,  const int64_t s33,
+        const fattn_bias_indexed bias) {
+    GGML_UNUSED_VARS(KV_rows_ptr, max_bias, m0, m1, n_head_log2, ne00, ne03, ne10, ne13, ne31, bias);
+    const fattn_d512_k_eq_v_rope dummy_k_eq_v = {};
+    flash_attn_tile_dp4a_d512_body<ncols1, ncols2, use_logit_softcap, false>(
+        Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr,
+        scale, logit_softcap,
+        ne01, ne02, s01, s02, s03,
+        ne11, ne12, s11, s12, s13,
+        s21, s22, s23,
+        ne32, ne33, s31, s32, s33,
+        dummy_k_eq_v);
+}
 
+template <int ncols1, int ncols2, bool use_logit_softcap>
+__launch_bounds__(fattn_tile_dp4a_d512_nwarps(ncols1 * ncols2) * 32, fattn_tile_dp4a_d512_occupancy(ncols1 * ncols2, true))
+static __global__ void flash_attn_tile_dp4a_d512_k_eq_v(
+        const float2 * __restrict__ Q_ptr,
+        const char   * __restrict__ V_ptr,
+        const half   * __restrict__ mask_ptr,
+        const float  * __restrict__ sinks_ptr,
+        const int    * __restrict__ KV_max_ptr,
+        float        * __restrict__ dst_ptr,
+        float2       * __restrict__ dst_meta_ptr,
+        const float scale,
+        const float logit_softcap,
+        const uint3   ne01, const int32_t ne02,
+        const int32_t s01,  const int32_t s02,  const int32_t s03,
+        const int32_t ne11, const int32_t ne12,
+        const int32_t s21,  const int32_t s22,  const int64_t s23,
+        const int32_t ne32, const int32_t ne33,
+        const int32_t s31,  const int64_t s32,  const int64_t s33,
+        const fattn_d512_k_eq_v_rope k_eq_v) {
+    flash_attn_tile_dp4a_d512_body<ncols1, ncols2, use_logit_softcap, true>(
+        Q_ptr, V_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr,
+        scale, logit_softcap,
+        ne01, ne02, s01, s02, s03,
+        ne11, ne12, s21, s22, s23,
+        s21, s22, s23,
+        ne32, ne33, s31, s32, s33,
+        k_eq_v);
+}
+
+template <int ncols1, int ncols2, bool use_logit_softcap>
+static void launch_fattn_d512_k_eq_v(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     constexpr int DV        = 512;
     constexpr int warp_size = 32;
     constexpr int nbatch_fa = 32;
-    constexpr size_t nbytes_shared = 0;
+    constexpr int ncols     = ncols1 * ncols2;
+    constexpr int nwarps    = fattn_tile_dp4a_d512_nwarps(ncols);
+
+    const ggml_tensor * Q      = dst->src[0];
+    const ggml_tensor * V      = dst->src[2];
+    const ggml_tensor * mask   = dst->src[3];
+    const ggml_tensor * sinks  = dst->src[4];
+    const ggml_tensor * k_norm = dst->src[8];
+    const ggml_tensor * k_pos  = dst->src[9];
+
+    ggml_cuda_pool & pool = ctx.pool();
+    cudaStream_t main_stream = ctx.stream();
+    const int id  = ggml_cuda_get_device();
+    const int nsm = ggml_cuda_info().devices[id].nsm;
+
+    ggml_cuda_pool_alloc<int>    KV_max(pool);
+    ggml_cuda_pool_alloc<float>  dst_tmp(pool);
+    ggml_cuda_pool_alloc<float2> dst_tmp_meta(pool);
+
+    const int gqa_ratio    = Q->ne[2] / V->ne[2];
+    const int ntiles_x     = (Q->ne[1] + ncols1 - 1) / ncols1;
+    const int ntiles_z_gqa = (gqa_ratio + ncols2 - 1) / ncols2;
+    const int ntiles_dst   = ntiles_x * ntiles_z_gqa * V->ne[2] * Q->ne[3];
+    const int64_t n_kv     = V->ne[1];
+
+    const bool scan_mask = mask && mask->ne[2] == 1 && mask->ne[1] / ncols1 >= ntiles_x &&
+        n_kv % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1);
+    if (scan_mask) {
+        const int64_t s31 = mask->nb[1] / sizeof(half2);
+        const int64_t s33 = mask->nb[3] / sizeof(half2);
+
+        const dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);
+        const dim3 block_dim_KV_max(FATTN_KQ_STRIDE / 2, 1, 1);
+        const int iter_k = n_kv / FATTN_KQ_STRIDE;
+
+        KV_max.alloc(blocks_num_KV_max.x * blocks_num_KV_max.y);
+        ggml_cuda_kernel_launch_params lp_mask(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
+        launch_fattn_mask_to_KV_max<ncols1>(lp_mask,
+            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, init_fastdiv_values(mask->ne[3]), s33);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    auto kernel = flash_attn_tile_dp4a_d512_k_eq_v<ncols1, ncols2, use_logit_softcap>;
+    const dim3 block_dim(warp_size, nwarps, 1);
+    int max_blocks_per_sm = 1;
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, kernel, block_dim.x * block_dim.y, 0));
+    GGML_ASSERT(max_blocks_per_sm > 0);
+
+    const int ntiles_KV = (n_kv + nbatch_fa - 1) / nbatch_fa;
+    int parallel_blocks = std::min(max_blocks_per_sm, ntiles_KV);
+
+    const int blocks_per_wave = nsm * max_blocks_per_sm;
+    int nwaves_best = 0;
+    int efficiency_percent_best = 0;
+    for (int pb = parallel_blocks; pb <= ntiles_KV; ++pb) {
+        const int nblocks_total = ntiles_dst * pb;
+        const int nwaves = (nblocks_total + blocks_per_wave - 1) / blocks_per_wave;
+        const int eff = 100 * nblocks_total / (nwaves * blocks_per_wave);
+        if (efficiency_percent_best >= 95 && nwaves > nwaves_best) {
+            break;
+        }
+        if (eff > efficiency_percent_best) {
+            nwaves_best = nwaves;
+            efficiency_percent_best = eff;
+            parallel_blocks = pb;
+        }
+    }
+
+    const dim3 blocks_num(ntiles_x, parallel_blocks, ntiles_z_gqa * V->ne[2] * Q->ne[3]);
+    if (parallel_blocks > 1) {
+        dst_tmp.alloc(parallel_blocks * ggml_nelements(dst));
+        dst_tmp_meta.alloc(parallel_blocks * ggml_nrows(dst));
+    }
+
+    float scale         = 1.0f;
+    float logit_softcap = 0.0f;
+    memcpy(&scale,         (const float *) dst->op_params + 0, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    if (logit_softcap != 0.0f) {
+        scale /= logit_softcap;
+    }
+
+    const float freq_base   = ggml_get_op_params_f32(dst,  5);
+    const float freq_scale  = ggml_get_op_params_f32(dst,  6);
+    const float ext_factor  = ggml_get_op_params_f32(dst,  7);
+    const float attn_factor = ggml_get_op_params_f32(dst,  8);
+    const float corr_dim0   = ggml_get_op_params_f32(dst,  9);
+    const float corr_dim1   = ggml_get_op_params_f32(dst, 10);
+
+    const fattn_d512_k_eq_v_rope k_eq_v = {
+        (const float   *) k_norm->data,
+        (const int32_t *) k_pos->data,
+        int32_t(k_pos->nb[1] / sizeof(int32_t)),
+        powf(freq_base, -2.0f / float(DV)),
+        freq_scale,
+        ext_factor,
+        attn_factor,
+        corr_dim0,
+        corr_dim1,
+    };
+
+    const uint3 ne01 = init_fastdiv_values(Q->ne[1]);
+    ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, main_stream);
+    ggml_cuda_kernel_launch(kernel, launch_params,
+        (const float2 *) Q->data,
+        (const char *) V->data,
+        mask ? (const half *) mask->data : nullptr,
+        sinks ? (const float *) sinks->data : nullptr,
+        KV_max.ptr,
+        parallel_blocks > 1 ? dst_tmp.ptr : (float *) dst->data,
+        dst_tmp_meta.ptr,
+        scale, logit_softcap,
+        ne01, int32_t(Q->ne[2]),
+        int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
+        int32_t(n_kv), int32_t(V->ne[2]),
+        int32_t(V->nb[1] / sizeof(block_q8_0)), int32_t(V->nb[2] / sizeof(block_q8_0)), int64_t(V->nb[3] / sizeof(block_q8_0)),
+        mask ? int32_t(mask->ne[2]) : 0, mask ? int32_t(mask->ne[3]) : 0,
+        mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
+        mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
+        mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
+        k_eq_v);
+    CUDA_CHECK(cudaGetLastError());
+
+    if (parallel_blocks > 1) {
+        const dim3 block_dim_combine(DV, 1, 1);
+        const dim3 blocks_num_combine(Q->ne[1], Q->ne[2], Q->ne[3]);
+        const size_t nbytes_shared_combine = parallel_blocks * sizeof(float2);
+
+        ggml_cuda_kernel_launch_params lp_combine(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
+        launch_fattn_combine_results<DV>(lp_combine,
+            dst_tmp.ptr, dst_tmp_meta.ptr, (float *) dst->data, parallel_blocks);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
+template <int ncols1, int ncols2, bool use_logit_softcap, bool use_k_eq_v>
+static void launch_fattn_tile_dp4a_d512_dispatch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if constexpr (use_k_eq_v) {
+        launch_fattn_d512_k_eq_v<ncols1, ncols2, use_logit_softcap>(ctx, dst);
+    } else {
+        constexpr int DV        = 512;
+        constexpr int warp_size = 32;
+        constexpr int nbatch_fa = 32;
+        constexpr int nwarps    = fattn_tile_dp4a_d512_nwarps(ncols1 * ncols2);
+        fattn_kernel_t kernel   = flash_attn_tile_dp4a_d512<ncols1, ncols2, use_logit_softcap>;
+        launch_fattn<DV, ncols1, ncols2, block_q8_0, block_q8_0>(
+            ctx, dst, kernel, nwarps, 0, nbatch_fa, false, false, false, false, warp_size);
+    }
+}
+
+template <int ncols2, bool use_logit_softcap, bool use_k_eq_v>
+static void launch_fattn_tile_dp4a_d512_switch_ncols1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * Q = dst->src[0];
 
     if (Q->ne[1] > 16 / ncols2) {
-        constexpr int cols_per_block = 32;
-        constexpr int nwarps = fattn_tile_dp4a_d512_nwarps(cols_per_block);
-        fattn_kernel_t kernel = flash_attn_tile_dp4a_d512<cols_per_block / ncols2, ncols2, use_logit_softcap>;
-        launch_fattn<DV, cols_per_block / ncols2, ncols2, block_q8_0, block_q8_0>(
-            ctx, dst, kernel, nwarps, nbytes_shared, nbatch_fa, false, false, false, false, warp_size);
+        launch_fattn_tile_dp4a_d512_dispatch<32 / ncols2, ncols2, use_logit_softcap, use_k_eq_v>(ctx, dst);
         return;
     }
 
     if constexpr (ncols2 <= 16) {
         if (Q->ne[1] > 8 / ncols2) {
-            constexpr int cols_per_block = 16;
-            constexpr int nwarps = fattn_tile_dp4a_d512_nwarps(cols_per_block);
-            fattn_kernel_t kernel = flash_attn_tile_dp4a_d512<cols_per_block / ncols2, ncols2, use_logit_softcap>;
-            launch_fattn<DV, cols_per_block / ncols2, ncols2, block_q8_0, block_q8_0>(
-                ctx, dst, kernel, nwarps, nbytes_shared, nbatch_fa, false, false, false, false, warp_size);
+            launch_fattn_tile_dp4a_d512_dispatch<16 / ncols2, ncols2, use_logit_softcap, use_k_eq_v>(ctx, dst);
             return;
         }
     }
 
     if constexpr (ncols2 <= 8) {
         if (Q->ne[1] > 4 / ncols2) {
-            constexpr int cols_per_block = 8;
-            constexpr int nwarps = fattn_tile_dp4a_d512_nwarps(cols_per_block);
-            fattn_kernel_t kernel = flash_attn_tile_dp4a_d512<cols_per_block / ncols2, ncols2, use_logit_softcap>;
-            launch_fattn<DV, cols_per_block / ncols2, ncols2, block_q8_0, block_q8_0>(
-                ctx, dst, kernel, nwarps, nbytes_shared, nbatch_fa, false, false, false, false, warp_size);
+            launch_fattn_tile_dp4a_d512_dispatch<8 / ncols2, ncols2, use_logit_softcap, use_k_eq_v>(ctx, dst);
             return;
         }
     }
 
     if constexpr (ncols2 <= 4) {
         if (Q->ne[1] > 2 / ncols2) {
-            constexpr int cols_per_block = 4;
-            constexpr int nwarps = fattn_tile_dp4a_d512_nwarps(cols_per_block);
-            fattn_kernel_t kernel = flash_attn_tile_dp4a_d512<cols_per_block / ncols2, ncols2, use_logit_softcap>;
-            launch_fattn<DV, cols_per_block / ncols2, ncols2, block_q8_0, block_q8_0>(
-                ctx, dst, kernel, nwarps, nbytes_shared, nbatch_fa, false, false, false, false, warp_size);
+            launch_fattn_tile_dp4a_d512_dispatch<4 / ncols2, ncols2, use_logit_softcap, use_k_eq_v>(ctx, dst);
             return;
         }
     }
 
     if constexpr (ncols2 <= 2) {
-        constexpr int cols_per_block = 2;
-        constexpr int nwarps = fattn_tile_dp4a_d512_nwarps(cols_per_block);
-        fattn_kernel_t kernel = flash_attn_tile_dp4a_d512<cols_per_block / ncols2, ncols2, use_logit_softcap>;
-        launch_fattn<DV, cols_per_block / ncols2, ncols2, block_q8_0, block_q8_0>(
-            ctx, dst, kernel, nwarps, nbytes_shared, nbatch_fa, false, false, false, false, warp_size);
+        launch_fattn_tile_dp4a_d512_dispatch<2 / ncols2, ncols2, use_logit_softcap, use_k_eq_v>(ctx, dst);
         return;
     }
 
     GGML_ABORT("fatal error");
 }
 
-template <bool use_logit_softcap>
+template <bool use_logit_softcap, bool use_k_eq_v>
 static void launch_fattn_tile_dp4a_d512_switch_ncols2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const int gqa_ratio = Q->ne[2] / K->ne[2];
 
     if (gqa_ratio % 8 == 0) {
-        launch_fattn_tile_dp4a_d512_switch_ncols1<8, use_logit_softcap>(ctx, dst);
+        launch_fattn_tile_dp4a_d512_switch_ncols1<8, use_logit_softcap, use_k_eq_v>(ctx, dst);
         return;
     }
     if (gqa_ratio % 4 == 0) {
-        launch_fattn_tile_dp4a_d512_switch_ncols1<4, use_logit_softcap>(ctx, dst);
+        launch_fattn_tile_dp4a_d512_switch_ncols1<4, use_logit_softcap, use_k_eq_v>(ctx, dst);
         return;
     }
     if (gqa_ratio % 2 == 0) {
-        launch_fattn_tile_dp4a_d512_switch_ncols1<2, use_logit_softcap>(ctx, dst);
+        launch_fattn_tile_dp4a_d512_switch_ncols1<2, use_logit_softcap, use_k_eq_v>(ctx, dst);
         return;
     }
     GGML_ABORT("fatal error");
 }
 
-static bool ggml_cuda_flash_attn_ext_tile_can_use_dp4a_d512(const int cc, const ggml_tensor * dst) {
+bool ggml_cuda_flash_attn_ext_tile_can_use_dp4a_d512(const int cc, const ggml_tensor * dst) {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     GGML_UNUSED_VARS(cc, dst);
     return false;
@@ -455,6 +781,13 @@ static bool ggml_cuda_flash_attn_ext_tile_can_use_dp4a_d512(const int cc, const 
         return false;
     }
 
+    if (ggml_flash_attn_ext_has_k_eq_v_rope(dst)) {
+        const int32_t n_rot_pairs = ggml_get_op_params_i32(dst, 11);
+        if (n_rot_pairs != 64 || dst->src[8]->type != GGML_TYPE_F32 || dst->src[9]->type != GGML_TYPE_I32) {
+            return false;
+        }
+    }
+
     float max_bias = 0.0f;
     memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
 
@@ -468,9 +801,19 @@ static void ggml_cuda_flash_attn_ext_tile_dp4a_d512(ggml_backend_cuda_context & 
     float logit_softcap = 0.0f;
     memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
 
-    if (logit_softcap == 0.0f) {
-        launch_fattn_tile_dp4a_d512_switch_ncols2<false>(ctx, dst);
+    const bool use_k_eq_v = ggml_flash_attn_ext_has_k_eq_v_rope(dst);
+
+    if (use_k_eq_v) {
+        if (logit_softcap == 0.0f) {
+            launch_fattn_tile_dp4a_d512_switch_ncols2<false, true>(ctx, dst);
+        } else {
+            launch_fattn_tile_dp4a_d512_switch_ncols2<true, true>(ctx, dst);
+        }
     } else {
-        launch_fattn_tile_dp4a_d512_switch_ncols2<true>(ctx, dst);
+        if (logit_softcap == 0.0f) {
+            launch_fattn_tile_dp4a_d512_switch_ncols2<false, false>(ctx, dst);
+        } else {
+            launch_fattn_tile_dp4a_d512_switch_ncols2<true, false>(ctx, dst);
+        }
     }
 }
