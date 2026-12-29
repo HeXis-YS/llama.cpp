@@ -260,33 +260,55 @@ static __global__ void flash_attn_tile_bf16_d512(
             KQ_acc[jc0] = 0.0f;
         }
 
-#pragma unroll 2
-        for (int p = 0; p < 8; ++p) {
+        const uint32_t * kv_row = &KV_bf16[row][half_id * 128];
+        if constexpr (use_k_eq_v) {
+            const float * k_rope_row = &k_eq_v_smem.K_rope_f32[row][half_id * 64];
 #pragma unroll
-            for (int s = 0; s < 16; ++s) {
-                float k0, k1;
-                if constexpr (use_k_eq_v) {
-                    if (p < 2) {
-                        const int c = half_id * 64 + p * 32 + s * 2;
-                        k0 = k_eq_v_smem.K_rope_f32[row][c + 0];
-                        k1 = k_eq_v_smem.K_rope_f32[row][c + 1];
-                    } else {
-                        const uint32_t kp = KV_bf16[row][half_id * 128 + p * 16 + s];
-                        k0 = __uint_as_float(kp << 16);
-                        k1 = __uint_as_float(kp & 0xFFFF0000u);
+            for (int p = 0; p < 2; ++p) {
+#pragma unroll
+                for (int s = 0; s < 16; ++s) {
+                    const float k0 = k_rope_row[p * 32 + s * 2 + 0];
+                    const float k1 = k_rope_row[p * 32 + s * 2 + 1];
+#pragma unroll
+                    for (int jc0 = 0; jc0 < cpw; ++jc0) {
+                        const float q0 = ggml_cuda_shfl(Q_r[jc0][p].x, s, 16);
+                        const float q1 = ggml_cuda_shfl(Q_r[jc0][p].y, s, 16);
+                        KQ_acc[jc0] = fmaf(k0, q0, KQ_acc[jc0]);
+                        KQ_acc[jc0] = fmaf(k1, q1, KQ_acc[jc0]);
                     }
-                } else {
-                    const uint32_t kp = KV_bf16[row][half_id * 128 + p * 16 + s];
-                    k0 = __uint_as_float(kp << 16);
-                    k1 = __uint_as_float(kp & 0xFFFF0000u);
                 }
-
+            }
+#pragma unroll 2
+            for (int p = 2; p < 8; ++p) {
 #pragma unroll
-                for (int jc0 = 0; jc0 < cpw; ++jc0) {
-                    const float q0 = ggml_cuda_shfl(Q_r[jc0][p].x, s, 16);
-                    const float q1 = ggml_cuda_shfl(Q_r[jc0][p].y, s, 16);
-                    KQ_acc[jc0] = fmaf(k0, q0, KQ_acc[jc0]);
-                    KQ_acc[jc0] = fmaf(k1, q1, KQ_acc[jc0]);
+                for (int s = 0; s < 16; ++s) {
+                    const uint32_t kp = kv_row[p * 16 + s];
+                    const float k0 = __uint_as_float(kp << 16);
+                    const float k1 = __uint_as_float(kp & 0xFFFF0000u);
+#pragma unroll
+                    for (int jc0 = 0; jc0 < cpw; ++jc0) {
+                        const float q0 = ggml_cuda_shfl(Q_r[jc0][p].x, s, 16);
+                        const float q1 = ggml_cuda_shfl(Q_r[jc0][p].y, s, 16);
+                        KQ_acc[jc0] = fmaf(k0, q0, KQ_acc[jc0]);
+                        KQ_acc[jc0] = fmaf(k1, q1, KQ_acc[jc0]);
+                    }
+                }
+            }
+        } else {
+#pragma unroll 2
+            for (int p = 0; p < 8; ++p) {
+#pragma unroll
+                for (int s = 0; s < 16; ++s) {
+                    const uint32_t kp = kv_row[p * 16 + s];
+                    const float k0 = __uint_as_float(kp << 16);
+                    const float k1 = __uint_as_float(kp & 0xFFFF0000u);
+#pragma unroll
+                    for (int jc0 = 0; jc0 < cpw; ++jc0) {
+                        const float q0 = ggml_cuda_shfl(Q_r[jc0][p].x, s, 16);
+                        const float q1 = ggml_cuda_shfl(Q_r[jc0][p].y, s, 16);
+                        KQ_acc[jc0] = fmaf(k0, q0, KQ_acc[jc0]);
+                        KQ_acc[jc0] = fmaf(k1, q1, KQ_acc[jc0]);
+                    }
                 }
             }
         }
