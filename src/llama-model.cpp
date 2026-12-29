@@ -733,7 +733,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
 
         // output
-        if (std::regex_match(tensor_name, pattern_output_weight)) {
+        if (std::regex_match(tensor_name, pattern_output_weight) ||
+                (tensor == ud->model->output && tensor != ud->model->tok_embd)) {
             if (is_dsv4) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
