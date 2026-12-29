@@ -30,7 +30,7 @@ static bool can_use_k_eq_v_single_cache(
     if (model.arch != LLM_ARCH_GEMMA4 || !offload || v_trans || !dev) {
         return false;
     }
-    if (type_k != GGML_TYPE_Q8_0 || type_v != GGML_TYPE_Q8_0) {
+    if (type_k != type_v || (type_k != GGML_TYPE_Q8_0 && type_k != GGML_TYPE_BF16)) {
         return false;
     }
     if (hparams.is_swa(il) || hparams.f_max_alibi_bias != 0.0f) {
@@ -79,8 +79,8 @@ static bool can_use_k_eq_v_single_cache(
         return false;
     }
 
-    ggml_tensor * q      = ggml_new_tensor_4d(pctx, GGML_TYPE_F32,  512, 1,   n_head,    1);
-    ggml_tensor * kv     = ggml_new_tensor_4d(pctx, GGML_TYPE_Q8_0, 512, 256, n_head_kv, 1);
+    ggml_tensor * q      = ggml_new_tensor_4d(pctx, GGML_TYPE_F32, 512, 1,   n_head,    1);
+    ggml_tensor * kv     = ggml_new_tensor_4d(pctx, type_k,        512, 256, n_head_kv, 1);
     ggml_tensor * mask   = ggml_new_tensor_4d(pctx, GGML_TYPE_F16,  256, 1,   1,         1);
     ggml_tensor * k_norm = ggml_new_tensor_1d(pctx, GGML_TYPE_F32,  512);
     ggml_tensor * k_pos  = ggml_new_tensor_2d(pctx, GGML_TYPE_I32,  256, 1);
