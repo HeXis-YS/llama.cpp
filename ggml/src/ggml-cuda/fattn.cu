@@ -817,7 +817,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     if (ggml_flash_attn_ext_has_k_eq_v_rope(dst)) {
         const int cc = ggml_cuda_info().devices[device].cc;
-        return ggml_cuda_flash_attn_ext_tile_can_use_dp4a_d512(cc, dst)
+        return (ggml_cuda_flash_attn_ext_tile_can_use_dp4a_d512(cc, dst) ||
+                ggml_cuda_flash_attn_ext_tile_can_use_bf16_d512(cc, dst))
             ? BEST_FATTN_KERNEL_TILE
             : BEST_FATTN_KERNEL_NONE;
     }
@@ -1074,7 +1075,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
         case BEST_FATTN_KERNEL_TILE: {
             const int cc = ggml_cuda_info().devices[device].cc;
             need_f16_K = !ggml_cuda_flash_attn_ext_tile_can_use_quant(cc, dst) &&
-                         !ggml_cuda_flash_attn_ext_tile_can_use_dp4a_d512(cc, dst);
+                         !ggml_cuda_flash_attn_ext_tile_can_use_dp4a_d512(cc, dst) &&
+                         !ggml_cuda_flash_attn_ext_tile_can_use_bf16_d512(cc, dst);
             need_f16_V = need_f16_K;
         } break;
         case BEST_FATTN_KERNEL_MMA_F16:

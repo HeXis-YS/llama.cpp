@@ -1,6 +1,7 @@
 #include "common-context.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-tile-dp4a-d512.cuh"
+#include "fattn-tile-bf16-d512.cuh"
 
 template <ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -142,6 +143,11 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     if (ggml_cuda_flash_attn_ext_tile_can_use_dp4a_d512(cc, dst)) {
         ggml_cuda_flash_attn_ext_tile_dp4a_d512(ctx, dst);
+        return;
+    }
+
+    if (ggml_cuda_flash_attn_ext_tile_can_use_bf16_d512(cc, dst)) {
+        ggml_cuda_flash_attn_ext_tile_bf16_d512(ctx, dst);
         return;
     }
 

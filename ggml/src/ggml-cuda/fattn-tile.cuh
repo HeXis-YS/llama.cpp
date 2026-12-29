@@ -1408,6 +1408,9 @@ bool ggml_cuda_flash_attn_ext_tile_can_use_quant(const int cc, const ggml_tensor
 // Whether the Pascal DP4A D=512 tile kernel handles this op directly on Q8_0 K/V (including k_eq_v).
 bool ggml_cuda_flash_attn_ext_tile_can_use_dp4a_d512(const int cc, const ggml_tensor * dst);
 
+// Whether the Pascal direct BF16 D=512 tile kernel handles this op without FP16 conversion (including k_eq_v).
+bool ggml_cuda_flash_attn_ext_tile_can_use_bf16_d512(const int cc, const ggml_tensor * dst);
+
 // Whether the tile kernel for quantized K/V data is preferred over the other kernels.
 bool ggml_cuda_flash_attn_ext_tile_shall_use_quant(const int cc, const ggml_tensor * dst);
 
