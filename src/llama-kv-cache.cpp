@@ -389,8 +389,18 @@ llama_kv_cache::llama_kv_cache(
                     model.attn_rot ? "LLAMA_ATTN_ROT_DISABLE" : "llama_model_set_attn_rot");
         }
 
+        bool all_k_eq_v = !layers.empty();
+        for (const auto & layer : layers) {
+            if (!layer.is_k_eq_v) {
+                all_k_eq_v = false;
+                break;
+            }
+        }
+
+        // k_eq_v applies elementwise k_norm and RoPE on the fly, which does not commute with Hadamard rotation
         bool attn_rot_k =
             !attn_rot_disable &&
+            !all_k_eq_v &&
             n_embd_head_k_all > 0 &&
             ggml_is_quantized(type_k) &&
             hparams.n_embd_head_k() % 64 == 0;
@@ -402,6 +412,7 @@ llama_kv_cache::llama_kv_cache(
 
         const bool attn_rot_v =
             !attn_rot_disable &&
+            !all_k_eq_v &&
             n_embd_head_v_all > 0 &&
             ggml_is_quantized(type_v) &&
             hparams.n_embd_head_v() % 64 == 0;
@@ -461,6 +472,9 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
 
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_map;
     for (auto & layer : layers) {
+        if (layer.is_k_eq_v) {
+            continue;
+        }
         for (bool is_k : { true, false }) {
             const uint32_t n_rot = is_k ? n_rot_k : n_rot_v;
             auto * cache = is_k ? layer.k : layer.v;
