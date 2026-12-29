@@ -1,5 +1,6 @@
 #include "common-context.cuh"
 #include "fattn-tile.cuh"
+#include "fattn-tile-dp4a-d512.cuh"
 
 template <ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -137,8 +138,14 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_quant(const int cc, const ggml_tens
 void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
 
-    if (ggml_cuda_flash_attn_ext_tile_can_use_quant(ggml_cuda_info().devices[ctx.device].cc, dst)) {
+    if (ggml_cuda_flash_attn_ext_tile_can_use_dp4a_d512(cc, dst)) {
+        ggml_cuda_flash_attn_ext_tile_dp4a_d512(ctx, dst);
+        return;
+    }
+
+    if (ggml_cuda_flash_attn_ext_tile_can_use_quant(cc, dst)) {
         if constexpr (GGML_CUDA_FA_Q4_0_Q4_0) {
             if (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) {
                 ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
