@@ -680,117 +680,101 @@ static void launch_fattn_d512_k_eq_v(ggml_backend_cuda_context & ctx, ggml_tenso
     }
 
     if (getenv("LLAMA_DEBUG_KEQV") != nullptr) {
-        static bool printed = false;
-        if (!printed) {
-            printed = true;
+        static int call_idx = 0;
+        const int ci = call_idx++;
+        if (ci < 30) {
             CUDA_CHECK(cudaStreamSynchronize(main_stream));
 
             const int n_chk = int(n_kv < 32 ? n_kv : 32);
-            const int j_dbg = int(Q->ne[1] > 1 ? (Q->ne[1] - 1 < 5 ? Q->ne[1] - 1 : 5) : 0);
+            const int j_dbg = int(Q->ne[1] - 1);
 
-            int32_t    h_kpos[32] = {};
-            float      h_knorm[512] = {};
-            float      h_q[512] = {};
+            int32_t     h_kpos[32] = {};
+            float       h_knorm[512] = {};
             ggml_fp16_t h_mask[32] = {};
-            block_q8_0 h_v[32][16];
-            float      h_dst[512] = {};
-
             CUDA_CHECK(cudaMemcpy(h_kpos, k_pos->data, n_chk * sizeof(int32_t), cudaMemcpyDeviceToHost));
             CUDA_CHECK(cudaMemcpy(h_knorm, k_norm->data, 512 * sizeof(float), cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpy(h_q, (const char *) Q->data + j_dbg * Q->nb[1], 512 * sizeof(float), cudaMemcpyDeviceToHost));
             if (mask) {
                 CUDA_CHECK(cudaMemcpy(h_mask, (const char *) mask->data + j_dbg * mask->nb[1], n_chk * sizeof(ggml_fp16_t), cudaMemcpyDeviceToHost));
             }
-            for (int r = 0; r < n_chk; ++r) {
-                CUDA_CHECK(cudaMemcpy(h_v[r], (const char *) V->data + r * V->nb[1], 16 * sizeof(block_q8_0), cudaMemcpyDeviceToHost));
-            }
-            CUDA_CHECK(cudaMemcpy(h_dst, (const char *) dst->data + j_dbg * dst->nb[2], 512 * sizeof(float), cudaMemcpyDeviceToHost));
 
-            fprintf(stderr, "[KEQV_DBG] Q=[%lld,%lld,%lld,%lld] V=[%lld,%lld,%lld,%lld] V.nb=[%zu,%zu,%zu] ncols=%dx%d pb=%d j_dbg=%d\n",
-                (long long) Q->ne[0], (long long) Q->ne[1], (long long) Q->ne[2], (long long) Q->ne[3],
-                (long long) V->ne[0], (long long) V->ne[1], (long long) V->ne[2], (long long) V->ne[3],
-                V->nb[1], V->nb[2], V->nb[3], ncols1, ncols2, parallel_blocks, j_dbg);
-            fprintf(stderr, "[KEQV_DBG] scale=%.6f softcap=%.6f fbase=%.1f fscale=%.6f ext=%.6f attn=%.6f cd=[%.3f,%.3f] tscale=%.6f\n",
-                scale, logit_softcap, freq_base, freq_scale, ext_factor, attn_factor, corr_dim0, corr_dim1, k_eq_v.theta_scale);
-            fprintf(stderr, "[KEQV_DBG] k_pos[0..7]=%d %d %d %d %d %d %d %d\n",
-                h_kpos[0], h_kpos[1], h_kpos[2], h_kpos[3], h_kpos[4], h_kpos[5], h_kpos[6], h_kpos[7]);
-            fprintf(stderr, "[KEQV_DBG] k_norm[0..3]=%.4f %.4f %.4f %.4f [64..67]=%.4f %.4f %.4f %.4f [256..259]=%.4f %.4f %.4f %.4f\n",
-                h_knorm[0], h_knorm[1], h_knorm[2], h_knorm[3],
-                h_knorm[64], h_knorm[65], h_knorm[66], h_knorm[67],
-                h_knorm[256], h_knorm[257], h_knorm[258], h_knorm[259]);
-            fprintf(stderr, "[KEQV_DBG] mask[0..7]=%.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f Q[0..3]=%.4f %.4f %.4f %.4f\n",
-                ggml_fp16_to_fp32(h_mask[0]), ggml_fp16_to_fp32(h_mask[1]), ggml_fp16_to_fp32(h_mask[2]), ggml_fp16_to_fp32(h_mask[3]),
-                ggml_fp16_to_fp32(h_mask[4]), ggml_fp16_to_fp32(h_mask[5]), ggml_fp16_to_fp32(h_mask[6]), ggml_fp16_to_fp32(h_mask[7]),
-                h_q[0], h_q[1], h_q[2], h_q[3]);
+            float max_diff_h[4] = {};
+            int   bad_total = 0;
+            const int n_hkv = int(V->ne[2] < 4 ? V->ne[2] : 4);
+            const int gqa_r = int(Q->ne[2] / V->ne[2]);
+            for (int hkv = 0; hkv < n_hkv; ++hkv) {
+                const int hq = hkv * gqa_r + (hkv % gqa_r);
+                float      h_q[512] = {};
+                block_q8_0 h_v[32][16];
+                float      h_dst[512] = {};
+                CUDA_CHECK(cudaMemcpy(h_q, (const char *) Q->data + j_dbg * Q->nb[1] + hq * Q->nb[2], 512 * sizeof(float), cudaMemcpyDeviceToHost));
+                for (int r = 0; r < n_chk; ++r) {
+                    CUDA_CHECK(cudaMemcpy(h_v[r], (const char *) V->data + r * V->nb[1] + hkv * V->nb[2], 16 * sizeof(block_q8_0), cudaMemcpyDeviceToHost));
+                }
+                CUDA_CHECK(cudaMemcpy(h_dst, (const char *) dst->data + j_dbg * dst->nb[2] + hq * dst->nb[1], 512 * sizeof(float), cudaMemcpyDeviceToHost));
 
-            float vf[32][512];
-            float scores[32];
-            float smax = -1e30f;
-            for (int r = 0; r < n_chk; ++r) {
-                for (int ib = 0; ib < 16; ++ib) {
-                    ggml_fp16_t d16;
-                    memcpy(&d16, &h_v[r][ib].d, sizeof(d16));
-                    const float d = ggml_fp16_to_fp32(d16);
-                    for (int l = 0; l < 32; ++l) {
-                        vf[r][ib * 32 + l] = d * float(h_v[r][ib].qs[l]);
+                float vf[32][512];
+                float scores[32];
+                float smax = -1e30f;
+                for (int r = 0; r < n_chk; ++r) {
+                    for (int ib = 0; ib < 16; ++ib) {
+                        ggml_fp16_t d16;
+                        memcpy(&d16, &h_v[r][ib].d, sizeof(d16));
+                        const float d = ggml_fp16_to_fp32(d16);
+                        for (int l = 0; l < 32; ++l) {
+                            vf[r][ib * 32 + l] = d * float(h_v[r][ib].qs[l]);
+                        }
+                    }
+                    float kf[512];
+                    for (int d = 0; d < 512; ++d) {
+                        kf[d] = vf[r][d] * h_knorm[d];
+                    }
+                    for (int d0 = 0; d0 < 64; ++d0) {
+                        const float th = float(h_kpos[r]) * powf(k_eq_v.theta_scale, float(d0)) * freq_scale;
+                        const float c = cosf(th) * attn_factor;
+                        const float s = sinf(th) * attn_factor;
+                        const float x0 = kf[d0];
+                        const float x1 = kf[256 + d0];
+                        kf[d0]       = x0 * c - x1 * s;
+                        kf[256 + d0] = x0 * s + x1 * c;
+                    }
+                    float dot = 0.0f;
+                    for (int d = 0; d < 512; ++d) {
+                        dot += h_q[d] * kf[d];
+                    }
+                    dot *= scale;
+                    if (mask) {
+                        dot += ggml_fp16_to_fp32(h_mask[r]);
+                    }
+                    scores[r] = dot;
+                    if (dot > smax) {
+                        smax = dot;
                     }
                 }
-                float kf[512];
+                float ssum = 0.0f;
+                float ref[512] = {};
+                for (int r = 0; r < n_chk; ++r) {
+                    const float w = expf(scores[r] - smax);
+                    ssum += w;
+                    for (int d = 0; d < 512; ++d) {
+                        ref[d] += w * vf[r][d];
+                    }
+                }
                 for (int d = 0; d < 512; ++d) {
-                    kf[d] = vf[r][d] * h_knorm[d];
-                }
-                for (int d0 = 0; d0 < 64; ++d0) {
-                    const float th = float(h_kpos[r]) * powf(k_eq_v.theta_scale, float(d0)) * freq_scale;
-                    const float c = cosf(th) * attn_factor;
-                    const float s = sinf(th) * attn_factor;
-                    const float x0 = kf[d0];
-                    const float x1 = kf[256 + d0];
-                    kf[d0]       = x0 * c - x1 * s;
-                    kf[256 + d0] = x0 * s + x1 * c;
-                }
-                float dot = 0.0f;
-                for (int d = 0; d < 512; ++d) {
-                    dot += h_q[d] * kf[d];
-                }
-                dot *= scale;
-                if (mask) {
-                    dot += ggml_fp16_to_fp32(h_mask[r]);
-                }
-                scores[r] = dot;
-                if (dot > smax) {
-                    smax = dot;
-                }
-            }
-            float ssum = 0.0f;
-            float ref[512] = {};
-            for (int r = 0; r < n_chk; ++r) {
-                const float w = expf(scores[r] - smax);
-                ssum += w;
-                for (int d = 0; d < 512; ++d) {
-                    ref[d] += w * vf[r][d];
-                }
-            }
-            float max_diff = 0.0f;
-            int bad = 0;
-            for (int d = 0; d < 512; ++d) {
-                ref[d] /= ssum;
-                if (!std::isfinite(h_dst[d])) {
-                    ++bad;
-                } else {
-                    const float diff = fabsf(h_dst[d] - ref[d]);
-                    if (diff > max_diff) {
-                        max_diff = diff;
+                    ref[d] /= ssum;
+                    if (!std::isfinite(h_dst[d])) {
+                        ++bad_total;
+                    } else {
+                        const float diff = fabsf(h_dst[d] - ref[d]);
+                        if (diff > max_diff_h[hkv]) {
+                            max_diff_h[hkv] = diff;
+                        }
                     }
                 }
             }
-            ggml_fp16_t v0d;
-            memcpy(&v0d, &h_v[0][0].d, sizeof(v0d));
-            fprintf(stderr, "[KEQV_DBG] V[0][0].d=%.6f scores[0..7]=%.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f\n",
-                ggml_fp16_to_fp32(v0d), scores[0], scores[1], scores[2], scores[3], scores[4], scores[5], scores[6], scores[7]);
-            fprintf(stderr, "[KEQV_DBG] GPU[0..7]=%.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f\n",
-                h_dst[0], h_dst[1], h_dst[2], h_dst[3], h_dst[4], h_dst[5], h_dst[6], h_dst[7]);
-            fprintf(stderr, "[KEQV_DBG] REF[0..7]=%.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f max_diff=%.6f nonfinite=%d\n",
-                ref[0], ref[1], ref[2], ref[3], ref[4], ref[5], ref[6], ref[7], max_diff, bad);
+            fprintf(stderr, "[KEQV_DBG] call=%02d dev=%d ne1=%lld j=%d pb=%d kpos[0..3]=%d,%d,%d,%d kn0=%.4f diff=[%.4f,%.4f,%.4f,%.4f] bad=%d\n",
+                ci, id, (long long) Q->ne[1], j_dbg, parallel_blocks,
+                h_kpos[0], h_kpos[1], h_kpos[2], h_kpos[3], h_knorm[0],
+                max_diff_h[0], max_diff_h[1], max_diff_h[2], max_diff_h[3], bad_total);
         }
     }
 }
