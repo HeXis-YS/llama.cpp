@@ -133,6 +133,12 @@ struct mtmd_context_params {
     // If it returns false, model loading is immediately aborted.
     mtmd_progress_callback progress_callback;
     void * progress_callback_user_data;
+
+    // optional NULL-terminated list of devices for tensor-parallel offloading
+    // when split_mode is LLAMA_SPLIT_MODE_TENSOR and device is NULL, weights and compute
+    // are split across these devices (or all GPU devices when devices is NULL) if supported
+    ggml_backend_dev_t * devices;
+    enum llama_split_mode split_mode;
 };
 
 MTMD_API const char * mtmd_default_marker(void);

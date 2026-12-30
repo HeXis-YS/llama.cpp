@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <unordered_set>
@@ -4738,7 +4739,9 @@ struct mtmd_model_loader {
                         throw std::runtime_error(mtmd_format("%s: failed to seek for tensor %s\n", __func__, t->name));
                     }
                     size_t num_bytes = ggml_nbytes(cur);
-                    if (ggml_backend_buft_is_host(buft)) {
+                    const bool can_read_direct = ggml_backend_buft_is_host(buft) &&
+                        strncmp(ggml_backend_buft_name(buft), "Meta(", 5) != 0;
+                    if (can_read_direct) {
                         // for the CPU and Metal backend, we can read directly into the tensor
                         fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
                     } else {
@@ -4963,6 +4966,83 @@ mtmd_model_caps mtmd_model_get_caps(const char * fname) {
     res.has_audio     = loader.has_audio;
     res.has_gen_audio = loader.has_gen_audio;
     return res;
+}
+
+bool mtmd_model_get_tp_info(const char * fname, mtmd_tp_info & info) {
+    info = {};
+    gguf_init_params gparams = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    gguf_context_ptr ctx_gguf(gguf_init_from_file(fname, gparams));
+    if (!ctx_gguf) {
+        return false;
+    }
+
+    auto get_bool = [&](const char * key, bool def) {
+        const int idx = gguf_find_key(ctx_gguf.get(), key);
+        return idx >= 0 ? gguf_get_val_bool(ctx_gguf.get(), idx) : def;
+    };
+    auto get_u32 = [&](const char * key, uint32_t def) {
+        const int idx = gguf_find_key(ctx_gguf.get(), key);
+        return idx >= 0 ? gguf_get_val_u32(ctx_gguf.get(), idx) : def;
+    };
+
+    const bool has_vision    = get_bool(KEY_HAS_VISION_ENC,    false);
+    const bool has_audio     = get_bool(KEY_HAS_AUDIO_ENC,     false);
+    const bool has_gen_audio = get_bool(KEY_HAS_GEN_AUDIO_ENC, false);
+    if (!has_vision || has_audio || has_gen_audio) {
+        return false;
+    }
+
+    int proj_idx = gguf_find_key(ctx_gguf.get(), KEY_PROJ_TYPE);
+    if (proj_idx < 0) {
+        proj_idx = gguf_find_key(ctx_gguf.get(), KEY_VISION_PROJ_TYPE);
+    }
+    if (proj_idx < 0) {
+        return false;
+    }
+    const std::string proj_str = gguf_get_val_str(ctx_gguf.get(), proj_idx);
+    if (projector_type_from_string(proj_str) != PROJECTOR_TYPE_GEMMA4V) {
+        return false;
+    }
+
+    if (gguf_find_tensor(ctx_gguf.get(), "v.blk.0.attn_qkv.weight") >= 0) {
+        return false;
+    }
+
+    const int64_t n_embd      = get_u32(mtmd_format(KEY_N_EMBD,      "vision").c_str(), 0);
+    const int64_t n_head      = get_u32(mtmd_format(KEY_N_HEAD,      "vision").c_str(), 0);
+    const int64_t n_embd_head = get_u32(mtmd_format(KEY_N_EMBD_HEAD, "vision").c_str(), 0);
+    const int64_t n_head_kv   = get_u32(mtmd_format(KEY_N_HEAD_KV,   "vision").c_str(), (uint32_t) n_head);
+    const int64_t n_ff        = get_u32(mtmd_format(KEY_N_FF,        "vision").c_str(), 0);
+
+    if (n_embd <= 0 || n_head <= 0 || n_head_kv <= 0 || n_ff <= 0) {
+        return false;
+    }
+    const int64_t d_head = n_embd_head > 0 ? n_embd_head : (n_embd / n_head);
+    if (d_head <= 0 || (n_embd_head == 0 && n_embd % n_head != 0)) {
+        return false;
+    }
+
+    auto max_blck_size = [&](const char * fmt) -> int64_t {
+        int64_t res = 1;
+        for (int il = 0; ; ++il) {
+            const int tidx = gguf_find_tensor(ctx_gguf.get(), mtmd_format(fmt, "v", il, "weight").c_str());
+            if (tidx < 0) {
+                break;
+            }
+            const int64_t b = ggml_blck_size(gguf_get_tensor_type(ctx_gguf.get(), tidx));
+            res = std::lcm(res, b);
+        }
+        return res;
+    };
+
+    info.supported          = true;
+    info.n_head             = n_head;
+    info.n_head_kv          = n_head_kv;
+    info.d_head             = d_head;
+    info.n_ff               = n_ff;
+    info.attn_o_blck_size   = max_blck_size(TN_ATTN_OUTPUT);
+    info.ffn_down_blck_size = max_blck_size(TN_FFN_DOWN);
+    return true;
 }
 
 //

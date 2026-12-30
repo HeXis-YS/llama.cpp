@@ -1718,3 +1718,16 @@ struct mtmd_model_caps {
 
 // read the modalities of an mmproj file without loading its tensors
 mtmd_model_caps mtmd_model_get_caps(const char * fname);
+
+struct mtmd_tp_info {
+    bool    supported          = false;
+    int64_t n_head             = 0;
+    int64_t n_head_kv          = 0;
+    int64_t d_head             = 0;
+    int64_t n_ff               = 0;
+    int64_t attn_o_blck_size   = 1;
+    int64_t ffn_down_blck_size = 1;
+};
+
+// inspect mmproj metadata to determine whether tensor parallelism is supported
+bool mtmd_model_get_tp_info(const char * fname, mtmd_tp_info & info);

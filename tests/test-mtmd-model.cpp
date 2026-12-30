@@ -4744,6 +4744,7 @@ static std::string get_tmp_gguf_path() {
 struct backend_config {
     std::string name;
     ggml_backend_dev_t dev; // nullptr = CPU
+    std::vector<ggml_backend_dev_t> tp_devs; // non-empty => NULL-terminated list for LLAMA_SPLIT_MODE_TENSOR
 };
 
 static int g_verbosity = 0;
@@ -4901,8 +4902,12 @@ static void run_stream(run_ctx & rc, const test_model & tm) {
 static bool run_model(const std::string & fname, llama_model * text_model, const test_model & tm,
         const backend_config & bc, std::vector<std::vector<float>> & outputs) {
     mtmd_context_params params = mtmd_context_params_default();
-    params.use_gpu       = bc.dev != nullptr;
+    params.use_gpu       = bc.dev != nullptr || !bc.tp_devs.empty();
     params.device        = bc.dev;
+    if (!bc.tp_devs.empty()) {
+        params.devices    = const_cast<ggml_backend_dev_t *>(bc.tp_devs.data());
+        params.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+    }
     params.print_timings = false;
     params.n_threads     = 4;
     params.warmup        = true;
@@ -4979,13 +4984,22 @@ int main(int argc, char ** argv) {
     for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
         has_gpu = has_gpu || ggml_backend_dev_type(ggml_backend_dev_get(i)) == GGML_BACKEND_DEVICE_TYPE_GPU;
     }
-    std::vector<backend_config> backends = {{"CPU", nullptr}};
+    std::vector<backend_config> backends = {{"CPU", nullptr, {}}};
+    std::vector<ggml_backend_dev_t> gpu_devs;
     for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         const auto type = ggml_backend_dev_type(dev);
         if (type == GGML_BACKEND_DEVICE_TYPE_GPU || (!has_gpu && type == GGML_BACKEND_DEVICE_TYPE_IGPU)) {
-            backends.push_back({ggml_backend_dev_name(dev), dev});
+            backends.push_back({ggml_backend_dev_name(dev), dev, {}});
+            gpu_devs.push_back(dev);
         }
+    }
+    if (gpu_devs.size() >= 2) {
+        std::vector<ggml_backend_dev_t> tp_devs = gpu_devs;
+        tp_devs.push_back(nullptr);
+        backends.push_back({"Meta-TP", nullptr, std::move(tp_devs)});
+    } else if (ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+        backends.push_back({"Meta-TP(CPUx2)", nullptr, {cpu_dev, cpu_dev, nullptr}});
     }
 
     int n_ok = 0;
@@ -5016,6 +5030,9 @@ int main(int argc, char ** argv) {
         bool ok = true;
         std::vector<std::vector<float>> out_ref;
         for (size_t ib = 0; ib < backends.size(); ib++) {
+            if (!backends[ib].tp_devs.empty() && proj != PROJECTOR_TYPE_GEMMA4V) {
+                continue;
+            }
             std::vector<std::vector<float>> out;
             bool res = false;
             try {

@@ -911,7 +911,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     postprocess_cpu_params(params.speculative.draft.cpuparams_batch, &params.cpuparams_batch);
 
     // default the mmproj device to the global device selection if not set explicitly with -mmdev
-    if (params.mmproj_use_gpu && params.mmproj_device == nullptr && !params.devices.empty()) {
+    // when using tensor parallelism with multiple devices, leave mmproj_device unset so mtmd can split across params.devices
+    if (params.mmproj_use_gpu && params.mmproj_device == nullptr && !params.devices.empty() &&
+        (params.split_mode != LLAMA_SPLIT_MODE_TENSOR || params.devices.size() <= 2)) {
         params.mmproj_device = params.devices.front();
         params.mmproj_use_gpu = params.mmproj_device != nullptr;
     }

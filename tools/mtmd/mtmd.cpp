@@ -28,6 +28,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <climits>
+#include <numeric>
+#include <string_view>
 #include <map>
 #include <mutex>
 #include <type_traits>
@@ -606,6 +608,8 @@ mtmd_context_params mtmd_context_params_default() {
         /* batch_max_tokens  */ 1024,
         /* progress_callback */ nullptr,
         /* progress_callback_user_data */ nullptr,
+        /* devices           */ nullptr,
+        /* split_mode        */ LLAMA_SPLIT_MODE_NONE,
     };
     return params;
 }
@@ -816,7 +820,80 @@ static llama_model * mtmd_voxcpm2_res_load(const char * fname, ggml_backend_dev_
     return model;
 }
 
+struct mtmd_tp_split_ud {
+    size_t  n_devices = 0;
+    int64_t g_q       = 1;
+    int64_t g_ffn     = 1;
+    int64_t gqa_ratio = 1;
+};
+
+static struct ggml_backend_meta_split_state mtmd_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata) {
+    const auto * ud = (const mtmd_tp_split_ud *) userdata;
+    const size_t n_devs = ud->n_devices;
+    const ggml_backend_meta_split_state mirrored = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+
+    if (tensor == nullptr || n_devs < 2) {
+        return mirrored;
+    }
+
+    const std::string_view name(tensor->name);
+    if (name.rfind("v.blk.", 0) != 0) {
+        return mirrored;
+    }
+
+    const size_t dot_after_il = name.find('.', 6);
+    if (dot_after_il == std::string_view::npos) {
+        return mirrored;
+    }
+    const std::string_view suffix = name.substr(dot_after_il + 1);
+
+    auto make_split = [&](ggml_backend_meta_split_axis axis, int64_t ne_s, int64_t g_s, int64_t div) {
+        ggml_backend_meta_split_state ss = {axis, {0}, {1}, 1};
+        int64_t low = 0;
+        for (size_t j = 0; j < n_devs - 1; j++) {
+            int64_t high = ne_s * (int64_t) (j + 1) / (int64_t) n_devs;
+            high -= high % g_s;
+            ss.ne[j] = (high - low) / div;
+            low = high;
+        }
+        ss.ne[n_devs - 1] = (ne_s - low) / div;
+        return ss;
+    };
+
+    if (suffix == "attn_q.weight") {
+        return make_split(GGML_BACKEND_SPLIT_AXIS_1, tensor->ne[1], ud->g_q, 1);
+    }
+    if (suffix == "attn_q.bias") {
+        return make_split(GGML_BACKEND_SPLIT_AXIS_0, tensor->ne[0], ud->g_q, 1);
+    }
+    if (suffix == "attn_k.weight" || suffix == "attn_v.weight") {
+        return make_split(GGML_BACKEND_SPLIT_AXIS_1, tensor->ne[1] * ud->gqa_ratio, ud->g_q, ud->gqa_ratio);
+    }
+    if (suffix == "attn_k.bias" || suffix == "attn_v.bias") {
+        return make_split(GGML_BACKEND_SPLIT_AXIS_0, tensor->ne[0] * ud->gqa_ratio, ud->g_q, ud->gqa_ratio);
+    }
+    if (suffix == "attn_out.weight") {
+        return make_split(GGML_BACKEND_SPLIT_AXIS_0, tensor->ne[0], ud->g_q, 1);
+    }
+    if (suffix == "ffn_up.weight" || suffix == "ffn_gate.weight") {
+        return make_split(GGML_BACKEND_SPLIT_AXIS_1, tensor->ne[1], ud->g_ffn, 1);
+    }
+    if (suffix == "ffn_up.bias" || suffix == "ffn_gate.bias") {
+        return make_split(GGML_BACKEND_SPLIT_AXIS_0, tensor->ne[0], ud->g_ffn, 1);
+    }
+    if (suffix == "ffn_down.weight") {
+        return make_split(GGML_BACKEND_SPLIT_AXIS_0, tensor->ne[0], ud->g_ffn, 1);
+    }
+
+    return mirrored;
+}
+
 struct mtmd_context {
+    // must outlive meta_device users (models and backends)
+    mtmd_tp_split_ud tp_split_ud;
+    std::vector<ggml_backend_dev_t> tp_devices;
+    ggml_backend_dev_t meta_device = nullptr;
+
     // must outlive the subcontexts below
     mtmd_models models;
     std::unique_ptr<mtmd_backends> backends; // shared by the subcontexts
@@ -933,7 +1010,50 @@ struct mtmd_context {
             }
         }
 
-        ggml_backend_dev_t device = mtmd_select_device(ctx_params.use_gpu, ctx_params.device);
+        ggml_backend_dev_t device = nullptr;
+        if (ctx_params.use_gpu && ctx_params.split_mode == LLAMA_SPLIT_MODE_TENSOR && ctx_params.device == nullptr) {
+            std::vector<ggml_backend_dev_t> devs;
+            if (ctx_params.devices != nullptr) {
+                for (ggml_backend_dev_t * d = ctx_params.devices; *d != nullptr; ++d) {
+                    devs.push_back(*d);
+                }
+            } else {
+                for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                    ggml_backend_dev_t d = ggml_backend_dev_get(i);
+                    if (ggml_backend_dev_buffer_type(d) == ggml_backend_cpu_buffer_type()) {
+                        continue;
+                    }
+                    devs.push_back(d);
+                }
+            }
+
+            mtmd_tp_info tp_info;
+            if (devs.size() >= 2 && devs.size() <= GGML_BACKEND_META_MAX_DEVICES && mtmd_model_get_tp_info(mmproj_fname, tp_info)) {
+                const int64_t gqa_ratio = tp_info.n_head % tp_info.n_head_kv == 0 ? tp_info.n_head / tp_info.n_head_kv : 0;
+                if (gqa_ratio > 0) {
+                    const int64_t g_q   = std::lcm(tp_info.d_head * gqa_ratio, tp_info.attn_o_blck_size);
+                    const int64_t g_ffn = tp_info.ffn_down_blck_size;
+                    const int64_t n_q   = tp_info.n_head * tp_info.d_head;
+                    const bool q_ok     = g_q > 0 && n_q % g_q == 0 && n_q >= (int64_t) devs.size() * g_q;
+                    const bool ffn_ok   = g_ffn > 0 && tp_info.n_ff % g_ffn == 0 && tp_info.n_ff >= (int64_t) devs.size() * g_ffn;
+                    if (q_ok && ffn_ok) {
+                        tp_split_ud.n_devices = devs.size();
+                        tp_split_ud.g_q       = g_q;
+                        tp_split_ud.g_ffn     = g_ffn;
+                        tp_split_ud.gqa_ratio = gqa_ratio;
+                        tp_devices            = std::move(devs);
+                        meta_device           = ggml_backend_meta_device(
+                            tp_devices.data(), tp_devices.size(), mtmd_meta_device_get_split_state, &tp_split_ud);
+                        device = meta_device;
+                        LOG_INF("%s: using tensor parallelism across %zu devices (%s)\n",
+                                __func__, tp_devices.size(), ggml_backend_dev_name(meta_device));
+                    }
+                }
+            }
+        }
+        if (device == nullptr) {
+            device = mtmd_select_device(ctx_params.use_gpu, ctx_params.device);
+        }
 
         mtmd_model_params model_params;
         model_params.image_min_tokens            = ctx_params.image_min_tokens;
@@ -5751,10 +5871,28 @@ mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
         mtmd_log_set(saved_log_callback, saved_log_user_data); // restore log callback
         // compute buffers are shared, weights are per model
         std::map<ggml_backend_dev_t, size_t> total_mem = ctx->backends->get_mem_compute();
-        for (const auto * m : { ctx->models.v.get(), ctx->models.a.get(), ctx->models.gen_a.get() }) {
-            if (m) {
-                for (auto & [dev, size] : m->mem_weights) {
-                    total_mem[dev] += size;
+        if (ctx->meta_device != nullptr && !ctx->tp_devices.empty()) {
+            // report per-device footprint on each underlying simple device so fit_params can account for it
+            size_t per_dev_mem = 0;
+            auto it_meta = total_mem.find(ctx->meta_device);
+            if (it_meta != total_mem.end()) {
+                per_dev_mem += it_meta->second;
+                total_mem.erase(it_meta);
+            }
+            for (const auto * m : { ctx->models.v.get(), ctx->models.a.get(), ctx->models.gen_a.get() }) {
+                if (m && m->buf) {
+                    per_dev_mem += ggml_backend_buffer_get_size(m->buf.get());
+                }
+            }
+            for (ggml_backend_dev_t simple_dev : ctx->tp_devices) {
+                total_mem[simple_dev] += per_dev_mem;
+            }
+        } else {
+            for (const auto * m : { ctx->models.v.get(), ctx->models.a.get(), ctx->models.gen_a.get() }) {
+                if (m) {
+                    for (auto & [dev, size] : m->mem_weights) {
+                        total_mem[dev] += size;
+                    }
                 }
             }
         }
