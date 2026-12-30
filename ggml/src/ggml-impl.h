@@ -138,6 +138,14 @@ static inline bool ggml_flash_attn_ext_has_k_eq_v_rope(const struct ggml_tensor 
     return a->src[8] != NULL && a->src[9] != NULL;
 }
 
+static inline bool ggml_flash_attn_ext_has_implicit_mask(const struct ggml_tensor * a) {
+    if (a->op != GGML_OP_FLASH_ATTN_EXT) {
+        return false;
+    }
+
+    return a->src[3] != NULL && a->src[3]->type == GGML_TYPE_I32;
+}
+
 static inline float ggml_compute_softplus_f32(float input) {
     return (input > 20.0f) ? input : log1pf(expf(input));
 }

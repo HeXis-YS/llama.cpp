@@ -145,6 +145,7 @@ static __global__ void flash_attn_tile_bf16_d512(
         const uint4    * __restrict__ K_ptr,
         const uint4    * __restrict__ V_ptr,
         const half     * __restrict__ mask_ptr,
+        const int2     * __restrict__ mask_i32_ptr,
         const float    * __restrict__ sinks_ptr,
         const int      * __restrict__ KV_max_ptr,
         float          * __restrict__ dst_ptr,
@@ -183,7 +184,9 @@ static __global__ void flash_attn_tile_bf16_d512(
     const float2   * Q_f2 = Q_ptr + int64_t(s03) * sequence + int64_t(s02) * head0;
     const uint4    * K_u4 = K_ptr + s13 * sequence + int64_t(s12) * (head0 / gqa_ratio);
     const uint4    * V_u4 = V_ptr + s23 * sequence + int64_t(s22) * (head0 / gqa_ratio);
-    const half     * maskh = mask_ptr ? mask_ptr + s33 * (sequence % ne33) + s32 * (head0 % ne32) : nullptr;
+    const half     * maskh      = mask_ptr ? mask_ptr + s33 * (sequence % ne33) + s32 * (head0 % ne32) : nullptr;
+    const int2     * mask_i32_s = mask_i32_ptr ? mask_i32_ptr + s33 * (sequence % ne33) : nullptr;
+    const int2     * mask_q_ptr = mask_i32_s ? mask_i32_s + ne11 : nullptr;
 
     // 128-bit vectorized shared memory (+1 pad per row eliminates bank conflicts with LDS.128).
     __shared__ uint4 KV_bf16[nbatch_fa][65];
@@ -243,6 +246,16 @@ static __global__ void flash_attn_tile_bf16_d512(
                 }
             }
             Q_r[jc0][p] = q;
+        }
+    }
+
+    int2 q_meta[cpw];
+    if (mask_q_ptr) {
+#pragma unroll
+        for (int jc0 = 0; jc0 < cpw; ++jc0) {
+            const int jc = ty * cpw + jc0;
+            const int j  = fastmodulo(col_Q_0 + jc / ncols2, ne01);
+            q_meta[jc0] = mask_q_ptr[j];
         }
     }
 
@@ -335,6 +348,7 @@ static __global__ void flash_attn_tile_bf16_d512(
         }
 
         // 3. Reduce halves, apply softcap/mask, online softmax, and rescale VKQ.
+        const int2 km = mask_i32_s ? mask_i32_s[k_VKQ_0 + row] : make_int2(0, 0);
         float KQ_reg[cpw];
 #pragma unroll
         for (int jc0 = 0; jc0 < cpw; ++jc0) {
@@ -347,7 +361,11 @@ static __global__ void flash_attn_tile_bf16_d512(
                 KQ_acc[jc0] = logit_softcap * tanhf(KQ_acc[jc0]);
             }
 
-            if (maskh) {
+            if (mask_i32_s) {
+                if (((uint32_t) km.y & (uint32_t) q_meta[jc0].y) == 0u || km.x > q_meta[jc0].x) {
+                    KQ_acc[jc0] = -INFINITY;
+                }
+            } else if (maskh) {
                 KQ_acc[jc0] += __half2float(maskh[int64_t(j) * s31 + k_VKQ_0 + row]);
             }
 
@@ -463,7 +481,7 @@ static __global__ void flash_attn_tile_bf16_d512(
         }
     }
 #else
-    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr, scale,
+    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, mask_i32_ptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr, scale,
         logit_softcap, ne01, ne02, s01, s02, s03, ne11, ne12, s11, s12, s13, s21, s22, s23,
         ne32, ne33, s31, s32, s33, k_eq_v);
     NO_DEVICE_CODE;
@@ -501,7 +519,8 @@ static void launch_fattn_bf16_d512(ggml_backend_cuda_context & ctx, ggml_tensor 
     const int ntiles_dst   = ntiles_x * ntiles_z_gqa * V->ne[2] * Q->ne[3];
     const int64_t n_kv     = V->ne[1];
 
-    const bool scan_mask = mask && mask->ne[2] == 1 && mask->ne[1] / ncols1 >= ntiles_x &&
+    const bool implicit_mask = mask && mask->type == GGML_TYPE_I32;
+    const bool scan_mask = mask && !implicit_mask && mask->ne[2] == 1 && mask->ne[1] / ncols1 >= ntiles_x &&
         n_kv % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
@@ -586,7 +605,8 @@ static void launch_fattn_bf16_d512(ggml_backend_cuda_context & ctx, ggml_tensor 
         (const float2 *) Q->data,
         (const uint4 *) K->data,
         (const uint4 *) V->data,
-        mask ? (const half *) mask->data : nullptr,
+        (mask && !implicit_mask) ? (const half *) mask->data : nullptr,
+        implicit_mask ? (const int2 *) mask->data : nullptr,
         sinks ? (const float *) sinks->data : nullptr,
         KV_max.ptr,
         parallel_blocks > 1 ? dst_tmp.ptr : (float *) dst->data,
@@ -598,9 +618,9 @@ static void launch_fattn_bf16_d512(ggml_backend_cuda_context & ctx, ggml_tensor 
         int32_t(K->nb[1] / sizeof(uint4)), int32_t(K->nb[2] / sizeof(uint4)), int64_t(K->nb[3] / sizeof(uint4)),
         int32_t(V->nb[1] / sizeof(uint4)), int32_t(V->nb[2] / sizeof(uint4)), int64_t(V->nb[3] / sizeof(uint4)),
         mask ? int32_t(mask->ne[2]) : 0, mask ? int32_t(mask->ne[3]) : 0,
-        mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
-        mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
-        mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
+        (mask && !implicit_mask) ? int32_t(mask->nb[1] / sizeof(half)) : 0,
+        (mask && !implicit_mask) ? int64_t(mask->nb[2] / sizeof(half)) : 0,
+        mask ? int64_t(mask->nb[3] / (implicit_mask ? sizeof(int2) : sizeof(half))) : 0,
         k_eq_v);
     CUDA_CHECK(cudaGetLastError());
 
@@ -713,7 +733,10 @@ bool ggml_cuda_flash_attn_ext_tile_can_use_bf16_d512(const int cc, const ggml_te
     memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
 
     const int gqa_ratio = Q->ne[2] / K->ne[2];
-    return mask != nullptr && mask->ne[2] == 1 && max_bias == 0.0f &&
+    const bool mask_ok = mask != nullptr && mask->ne[2] == 1 && (
+        mask->type == GGML_TYPE_F16 ||
+        (mask->type == GGML_TYPE_I32 && mask->ne[0] == 2 && mask->ne[1] == K->ne[1] + Q->ne[1] && mask->ne[3] == Q->ne[3]));
+    return mask_ok && max_bias == 0.0f &&
            K->ne[1] % FATTN_KQ_STRIDE == 0 && gqa_ratio % 2 == 0;
 #endif
 }

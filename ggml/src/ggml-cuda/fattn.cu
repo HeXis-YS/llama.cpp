@@ -815,7 +815,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
-    if (ggml_flash_attn_ext_has_k_eq_v_rope(dst)) {
+    if (ggml_flash_attn_ext_has_k_eq_v_rope(dst) || ggml_flash_attn_ext_has_implicit_mask(dst)) {
         const int cc = ggml_cuda_info().devices[device].cc;
         return (ggml_cuda_flash_attn_ext_tile_can_use_dp4a_d512(cc, dst) ||
                 ggml_cuda_flash_attn_ext_tile_can_use_bf16_d512(cc, dst))

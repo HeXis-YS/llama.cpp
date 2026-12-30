@@ -215,6 +215,7 @@ static __device__ __forceinline__ void flash_attn_tile_dp4a_d512_body(
         const char   * __restrict__ K_ptr,
         const char   * __restrict__ V_ptr,
         const half   * __restrict__ mask_ptr,
+        const int2   * __restrict__ mask_i32_ptr,
         const float  * __restrict__ sinks_ptr,
         const int    * __restrict__ KV_max_ptr,
         float        * __restrict__ dst_ptr,
@@ -253,7 +254,9 @@ static __device__ __forceinline__ void flash_attn_tile_dp4a_d512_body(
     const float2     * Q_f2 = Q_ptr + int64_t(s03) * sequence + int64_t(s02) * head0;
     const block_q8_0 * K_q8 = reinterpret_cast<const block_q8_0 *>(K_ptr) + s13 * sequence + int64_t(s12) * (head0 / gqa_ratio);
     const block_q8_0 * V_q8 = reinterpret_cast<const block_q8_0 *>(V_ptr) + s23 * sequence + int64_t(s22) * (head0 / gqa_ratio);
-    const half       * maskh = mask_ptr ? mask_ptr + s33 * (sequence % ne33) + s32 * (head0 % ne32) : nullptr;
+    const half       * maskh      = mask_ptr ? mask_ptr + s33 * (sequence % ne33) + s32 * (head0 % ne32) : nullptr;
+    const int2       * mask_i32_s = mask_i32_ptr ? mask_i32_ptr + s33 * (sequence % ne33) : nullptr;
+    const int2       * mask_q_ptr = mask_i32_s ? mask_i32_s + ne11 : nullptr;
 
     // Padded row strides (+1) eliminate shared-memory bank conflicts across 32 threads.
     // For use_k_eq_v with ncols <= 8, Q stays in warp registers so total smem stays under 24 KiB (2 blocks/SM).
@@ -354,6 +357,16 @@ static __device__ __forceinline__ void flash_attn_tile_dp4a_d512_body(
         __syncthreads();
     }
 
+    int2 q_meta[cpw];
+    if (mask_q_ptr) {
+#pragma unroll
+        for (int jc0 = 0; jc0 < cpw; ++jc0) {
+            const int jc = ty * cpw + jc0;
+            const int j  = fastmodulo(col_Q_0 + jc / ncols2, ne01);
+            q_meta[jc0] = mask_q_ptr[j];
+        }
+    }
+
     const int k_VKQ_max = KV_max_ptr ? KV_max_ptr[sequence * gridDim.x + blockIdx.x] : ne11;
     const int32_t * k_pos_seq = use_k_eq_v ? (k_eq_v.k_pos + int64_t(sequence) * k_eq_v.s_k_pos) : nullptr;
 
@@ -429,6 +442,7 @@ static __device__ __forceinline__ void flash_attn_tile_dp4a_d512_body(
         }
 
         // 3. Softcap, mask, online softmax, and rescale VKQ.
+        const int2 km = mask_i32_s ? mask_i32_s[k_VKQ_0 + tx] : make_int2(0, 0);
         float KQ_reg[cpw];
 #pragma unroll
         for (int jc0 = 0; jc0 < cpw; ++jc0) {
@@ -439,7 +453,11 @@ static __device__ __forceinline__ void flash_attn_tile_dp4a_d512_body(
                 KQ_acc[jc0] = logit_softcap * tanhf(KQ_acc[jc0]);
             }
 
-            if (maskh) {
+            if (mask_i32_s) {
+                if (((uint32_t) km.y & (uint32_t) q_meta[jc0].y) == 0u || km.x > q_meta[jc0].x) {
+                    KQ_acc[jc0] = -INFINITY;
+                }
+            } else if (maskh) {
                 KQ_acc[jc0] += __half2float(maskh[int64_t(j) * s31 + k_VKQ_0 + tx]);
             }
 
@@ -552,7 +570,7 @@ static __device__ __forceinline__ void flash_attn_tile_dp4a_d512_body(
         }
     }
 #else
-    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr, scale,
+    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, mask_i32_ptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr, scale,
         logit_softcap, ne01, ne02, s01, s02, s03, ne11, ne12, s11, s12, s13, s21, s22, s23,
         ne32, ne33, s31, s32, s33, k_eq_v);
     NO_DEVICE_CODE;
@@ -588,7 +606,7 @@ static __global__ void flash_attn_tile_dp4a_d512(
     GGML_UNUSED_VARS(KV_rows_ptr, max_bias, m0, m1, n_head_log2, ne00, ne03, ne10, ne13, ne31, bias);
     const fattn_d512_k_eq_v_rope dummy_k_eq_v = {};
     flash_attn_tile_dp4a_d512_body<ncols1, ncols2, use_logit_softcap, false>(
-        Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr,
+        Q_ptr, K_ptr, V_ptr, mask_ptr, nullptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr,
         scale, logit_softcap,
         ne01, ne02, s01, s02, s03,
         ne11, ne12, s11, s12, s13,
@@ -603,6 +621,7 @@ static __global__ void flash_attn_tile_dp4a_d512_k_eq_v(
         const float2 * __restrict__ Q_ptr,
         const char   * __restrict__ V_ptr,
         const half   * __restrict__ mask_ptr,
+        const int2   * __restrict__ mask_i32_ptr,
         const float  * __restrict__ sinks_ptr,
         const int    * __restrict__ KV_max_ptr,
         float        * __restrict__ dst_ptr,
@@ -617,7 +636,7 @@ static __global__ void flash_attn_tile_dp4a_d512_k_eq_v(
         const int32_t s31,  const int64_t s32,  const int64_t s33,
         const fattn_d512_k_eq_v_rope k_eq_v) {
     flash_attn_tile_dp4a_d512_body<ncols1, ncols2, use_logit_softcap, true>(
-        Q_ptr, V_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr,
+        Q_ptr, V_ptr, V_ptr, mask_ptr, mask_i32_ptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr,
         scale, logit_softcap,
         ne01, ne02, s01, s02, s03,
         ne11, ne12, s21, s22, s23,
@@ -656,7 +675,8 @@ static void launch_fattn_d512_k_eq_v(ggml_backend_cuda_context & ctx, ggml_tenso
     const int ntiles_dst   = ntiles_x * ntiles_z_gqa * V->ne[2] * Q->ne[3];
     const int64_t n_kv     = V->ne[1];
 
-    const bool scan_mask = mask && mask->ne[2] == 1 && mask->ne[1] / ncols1 >= ntiles_x &&
+    const bool implicit_mask = mask && mask->type == GGML_TYPE_I32;
+    const bool scan_mask = mask && !implicit_mask && mask->ne[2] == 1 && mask->ne[1] / ncols1 >= ntiles_x &&
         n_kv % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
@@ -737,7 +757,8 @@ static void launch_fattn_d512_k_eq_v(ggml_backend_cuda_context & ctx, ggml_tenso
     ggml_cuda_kernel_launch(kernel, launch_params,
         (const float2 *) Q->data,
         (const char *) V->data,
-        mask ? (const half *) mask->data : nullptr,
+        (mask && !implicit_mask) ? (const half *) mask->data : nullptr,
+        implicit_mask ? (const int2 *) mask->data : nullptr,
         sinks ? (const float *) sinks->data : nullptr,
         KV_max.ptr,
         parallel_blocks > 1 ? dst_tmp.ptr : (float *) dst->data,
@@ -748,9 +769,9 @@ static void launch_fattn_d512_k_eq_v(ggml_backend_cuda_context & ctx, ggml_tenso
         int32_t(n_kv), int32_t(V->ne[2]),
         int32_t(V->nb[1] / sizeof(block_q8_0)), int32_t(V->nb[2] / sizeof(block_q8_0)), int64_t(V->nb[3] / sizeof(block_q8_0)),
         mask ? int32_t(mask->ne[2]) : 0, mask ? int32_t(mask->ne[3]) : 0,
-        mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
-        mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
-        mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
+        (mask && !implicit_mask) ? int32_t(mask->nb[1] / sizeof(half)) : 0,
+        (mask && !implicit_mask) ? int64_t(mask->nb[2] / sizeof(half)) : 0,
+        mask ? int64_t(mask->nb[3] / (implicit_mask ? sizeof(int2) : sizeof(half))) : 0,
         k_eq_v);
     CUDA_CHECK(cudaGetLastError());
 
@@ -878,7 +899,11 @@ bool ggml_cuda_flash_attn_ext_tile_can_use_dp4a_d512(const int cc, const ggml_te
     memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
 
     const int gqa_ratio = Q->ne[2] / K->ne[2];
-    return mask != nullptr && mask->ne[2] == 1 && max_bias == 0.0f &&
+    const bool mask_ok = mask != nullptr && mask->ne[2] == 1 && (
+        mask->type == GGML_TYPE_F16 ||
+        (mask->type == GGML_TYPE_I32 && ggml_flash_attn_ext_has_k_eq_v_rope(dst) &&
+         mask->ne[0] == 2 && mask->ne[1] == K->ne[1] + Q->ne[1] && mask->ne[3] == Q->ne[3]));
+    return mask_ok && max_bias == 0.0f &&
            K->ne[1] % FATTN_KQ_STRIDE == 0 && gqa_ratio % 2 == 0;
 #endif
 }

@@ -9042,7 +9042,12 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
         memset(VKQ32, 0, DV*sizeof(float));
 
-        const ggml_fp16_t * mp = mask ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
+        const bool implicit_mask = mask && mask->type == GGML_TYPE_I32;
+        const int32_t * mask_k = implicit_mask ? (const int32_t *)((const char *) mask->data + (iq3 % mask->ne[3])*mask->nb[3]) : nullptr;
+        const int32_t * mask_q = implicit_mask ? mask_k + 2*(nek1 + iq1) : nullptr;
+        const int32_t  q_pos   = implicit_mask ? mask_q[0] : 0;
+        const uint32_t q_seq   = implicit_mask ? (uint32_t) mask_q[1] : 0u;
+        const ggml_fp16_t * mp = (mask && !implicit_mask) ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
 
         // k indices
         const int ik3 = iq3 / rk3;
@@ -9066,7 +9071,16 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         // ref: https://arxiv.org/pdf/2112.05682.pdf
 
         for (int64_t ic = ic_start; ic < ic_end; ++ic) {
-            float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
+            float mv = 0.0f;
+            if (implicit_mask) {
+                const int32_t  k_pos = mask_k[2*ic + 0];
+                const uint32_t k_seq = (uint32_t) mask_k[2*ic + 1];
+                if ((k_seq & q_seq) == 0u || k_pos > q_pos) {
+                    continue;
+                }
+            } else if (mp) {
+                mv = GGML_CPU_FP16_TO_FP32(mp[ic]);
+            }
             if (bias_row) {
                 GGML_ASSERT(bins[ic] >= 0 && bins[ic] < n_bins);
                 mv += bias_row[bins[ic]];
@@ -9686,7 +9700,9 @@ static void ggml_compute_forward_flash_attn_ext_f16(
                                      ggml_get_type_traits(k->type)->to_float != nullptr);
         const bool v_can_to_float = (v->type == GGML_TYPE_F32 || v->type == GGML_TYPE_F16 ||
                                      ggml_get_type_traits(v->type)->to_float != nullptr);
+        const bool has_implicit_mask = dst->src[3] && dst->src[3]->type == GGML_TYPE_I32;
         bool use_tiled = !use_ref &&
+                               !has_implicit_mask &&
                                (q->type == GGML_TYPE_F32 &&
                                 k_can_to_float &&
                                 v_can_to_float &&

@@ -69,11 +69,50 @@ static bool can_reuse_kq_mask(
     return res;
 }
 
+static bool should_use_implicit_attn_mask(
+        const llama_kv_cache_context * mctx,
+        const llama_ubatch & ubatch,
+        const llama_cparams & cparams) {
+    if (!cparams.flash_attn || cparams.training || ubatch.is_pos_2d() || !mctx->can_use_implicit_mask()) {
+        return false;
+    }
+    if (ubatch.seq_id) {
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            if (ubatch.seq_id[i][0] < 0 || ubatch.seq_id[i][0] >= 32) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool can_reuse_attn_mask(
         const llm_attn_mask & attn_mask,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
+    const bool use_implicit = should_use_implicit_attn_mask(mctx, ubatch, cparams);
+    const bool was_implicit = attn_mask.raw && attn_mask.raw->type == GGML_TYPE_I32;
+
+    if (use_implicit != was_implicit) {
+        return false;
+    }
+
+    if (use_implicit) {
+        const auto n_kv     = mctx->get_n_kv();
+        const auto n_tokens = ubatch.n_tokens;
+        const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+
+        bool res = true;
+        res &= attn_mask.rows == nullptr;
+        res &= attn_mask.n_kv == n_kv;
+        res &= attn_mask.raw->ne[0] == 2;
+        res &= attn_mask.raw->ne[1] == n_kv + n_tokens/n_stream;
+        res &= attn_mask.raw->ne[2] == 1;
+        res &= attn_mask.raw->ne[3] == n_stream;
+        return res;
+    }
+
     const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
@@ -110,6 +149,18 @@ static llm_attn_mask build_attn_inp_attn_mask(
     llm_attn_mask attn_mask;
 
     attn_mask.n_kv = mctx->get_n_kv();
+
+    if (should_use_implicit_attn_mask(mctx, ubatch, cparams)) {
+        const auto n_kv     = mctx->get_n_kv();
+        const auto n_tokens = ubatch.n_tokens;
+        const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+
+        attn_mask.rows = nullptr;
+        attn_mask.raw  = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, n_kv + n_tokens/n_stream, 1, n_stream);
+        ggml_set_input(attn_mask.raw);
+        ggml_set_name(attn_mask.raw, "attn_inp_kq_mask");
+        return attn_mask;
+    }
 
     const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
 

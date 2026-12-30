@@ -240,7 +240,10 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             ggml_tensor * full     = inp_attn->self_attn_mask.raw;
             ggml_tensor * full_swa = inp_attn->self_attn_mask_swa.raw;
 
-            const int64_t n_slices = full->ne[3], n_slice_tokens = full->ne[1];
+            const bool full_implicit = full->type == GGML_TYPE_I32;
+            const int64_t n_kv_full  = inp_attn->self_attn_mask.n_kv;
+            const int64_t n_slices = full->ne[3];
+            const int64_t n_slice_tokens = full_implicit ? (full->ne[1] - n_kv_full) : full->ne[1];
             const int64_t n_slice_outputs = llm_graph_input_gemma4_prune::max_outputs_per_slice(ubatch, n_slices, n_slice_tokens);
 
             n_rows = n_slices * n_slice_outputs;
@@ -248,7 +251,9 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             auto prune_input = std::make_unique<llm_graph_input_gemma4_prune>(n_slices, n_slice_tokens, n_slice_outputs);
             prune_input->full_mask = full;
             prune_input->full_mask_swa = full_swa;
-            prune_input->out_mask = ggml_new_tensor_4d(ctx0, full->type, full->ne[0], n_slice_outputs, 1, n_slices);
+            prune_input->out_mask = full_implicit
+                ? ggml_new_tensor_4d(ctx0, GGML_TYPE_I32, 2, n_kv_full + n_slice_outputs, 1, n_slices)
+                : ggml_new_tensor_4d(ctx0, full->type, full->ne[0], n_slice_outputs, 1, n_slices);
             prune_input->out_mask_swa = ggml_new_tensor_4d(ctx0, full_swa->type, full_swa->ne[0], n_slice_outputs, 1, n_slices);
             prune_input->inp_prune_ids  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rows);
             prune_input->inp_prune_keep = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_outputs);
@@ -658,6 +663,30 @@ void llm_graph_input_gemma4_prune::set_input(const llama_ubatch * ubatch) {
         }
 
         GGML_ASSERT(full->buffer && ggml_backend_buffer_is_host(full->buffer));
+        if (full->type == GGML_TYPE_I32) {
+            const int64_t n_kv_full = full->ne[1] - n_slice_tokens;
+            const size_t entry_bytes = 2 * sizeof(int32_t);
+            const auto * src = static_cast<const uint8_t *>(full->data);
+            std::vector<uint8_t> packed(size_t(n_slices) * size_t(n_kv_full + n_slice_outputs) * entry_bytes);
+
+            for (int64_t s = 0; s < n_slices; ++s) {
+                const uint8_t * src_s = src + size_t(s) * size_t(full->ne[1]) * entry_bytes;
+                uint8_t       * dst_s = packed.data() + size_t(s) * size_t(n_kv_full + n_slice_outputs) * entry_bytes;
+
+                memcpy(dst_s, src_s, size_t(n_kv_full) * entry_bytes);
+
+                const uint8_t * src_q = src_s + size_t(n_kv_full) * entry_bytes;
+                uint8_t       * dst_q = dst_s + size_t(n_kv_full) * entry_bytes;
+                for (int64_t j = 0; j < n_slice_outputs; ++j) {
+                    const int64_t t = take[size_t(s * n_slice_outputs + j)] - s * n_slice_tokens;
+                    memcpy(dst_q + size_t(j) * entry_bytes, src_q + size_t(t) * entry_bytes, entry_bytes);
+                }
+            }
+
+            ggml_backend_tensor_set(out, packed.data(), 0, packed.size());
+            return;
+        }
+
         const size_t row_bytes = full->ne[0] * ggml_element_size(full);
         const auto * src = static_cast<const uint8_t *>(full->data);
         std::vector<uint8_t> packed(take.size() * row_bytes);

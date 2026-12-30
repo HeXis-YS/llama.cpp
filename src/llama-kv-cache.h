@@ -212,6 +212,7 @@ public:
 
     bool is_k_eq_v(int32_t il) const;
     bool has_any_k_eq_v() const;
+    bool can_use_implicit_mask() const;
     ggml_tensor * get_k_norm(int32_t il) const;
 
     // store k_cur and v_cur in the cache based on the provided head location
@@ -306,6 +307,7 @@ private:
     };
 
     bool v_trans = true;  // the value tensor is transposed
+    bool use_implicit_mask = false;
 
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;
@@ -453,6 +455,7 @@ public:
 
     bool is_k_eq_v(int32_t il) const;
     bool has_any_k_eq_v() const;
+    bool can_use_implicit_mask() const;
     ggml_tensor * get_k_norm(int32_t il) const;
 
     // store k_cur and v_cur in the cache based on the provided head location

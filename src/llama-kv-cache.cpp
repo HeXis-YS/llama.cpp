@@ -92,6 +92,59 @@ static bool can_use_k_eq_v_single_cache(
     return supported;
 }
 
+static bool can_layer_use_implicit_mask(
+        const llama_model & model,
+        const llama_hparams & hparams,
+        ggml_type type_k,
+        ggml_type type_v,
+        bool v_trans,
+        bool is_k_eq_v,
+        uint32_t il,
+        ggml_backend_dev_t dev) {
+    if (v_trans || !dev) {
+        return false;
+    }
+    if (hparams.use_alibi || hparams.f_max_alibi_bias != 0.0f) {
+        return false;
+    }
+    const auto & ml = model.layers[il];
+    if (ml.attn_rel_b != nullptr || ml.attn_rel_b_enc != nullptr || ml.attn_rel_bias != nullptr ||
+        model.layers[0].attn_rel_b != nullptr || model.layers[0].attn_rel_b_enc != nullptr) {
+        return false;
+    }
+
+    const uint32_t n_embd_k  = hparams.n_embd_head_k(il);
+    const uint32_t n_embd_v  = hparams.n_embd_head_v(il);
+    const uint32_t n_head    = hparams.n_head(il);
+    const uint32_t n_head_kv = hparams.n_head_kv(il);
+    if (n_head == 0 || n_head_kv == 0) {
+        return false;
+    }
+
+    const size_t ctx_size = 16 * ggml_tensor_overhead();
+    std::vector<uint8_t> buf(ctx_size);
+    ggml_init_params params = { ctx_size, buf.data(), true };
+    ggml_context * pctx = ggml_init(params);
+    if (!pctx) {
+        return false;
+    }
+
+    ggml_tensor * q    = ggml_new_tensor_4d(pctx, GGML_TYPE_F32, n_embd_k, 1,   n_head,    1);
+    ggml_tensor * k    = ggml_new_tensor_4d(pctx, type_k,        n_embd_k, 256, n_head_kv, 1);
+    ggml_tensor * v    = is_k_eq_v ? k : ggml_new_tensor_4d(pctx, type_v, n_embd_v, 256, n_head_kv, 1);
+    ggml_tensor * mask = ggml_new_tensor_4d(pctx, GGML_TYPE_I32, 2, 256 + 1, 1, 1);
+    ggml_tensor * fa   = ggml_flash_attn_ext(pctx, q, k, v, mask, 1.0f, 0.0f, 0.0f);
+    if (is_k_eq_v) {
+        ggml_tensor * k_norm = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, n_embd_k);
+        ggml_tensor * k_pos  = ggml_new_tensor_2d(pctx, GGML_TYPE_I32, 256, 1);
+        ggml_flash_attn_ext_set_k_eq_v_rope(fa, k_norm, k_pos, 64, 1000000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    }
+
+    const bool supported = ggml_backend_dev_supports_op(dev, fa);
+    ggml_free(pctx);
+    return supported;
+}
+
 // orthonormal Walsh-Hadamard rotation matrix
 // note: res^2 == I
 static void ggml_gen_hadamard(ggml_tensor * tensor) {
@@ -328,6 +381,23 @@ llama_kv_cache::llama_kv_cache(
 
         layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream,
                 nullptr, nullptr, is_k_eq_v, is_k_eq_v ? model.layers[il].attn_k_norm : nullptr });
+    }
+
+    if (swa_type == LLAMA_SWA_TYPE_NONE && !is_mla && !is_indexer && !hparams.use_alibi && n_seq_max <= 32 && !layers.empty()) {
+        bool ok = true;
+        for (const auto & layer : layers) {
+            ggml_backend_dev_t probe_dev = offload ? model.dev_layer(layer.il) : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            const ggml_type tk = layer.k ? layer.k->type : type_k;
+            const ggml_type tv = layer.v ? layer.v->type : tk;
+            if (!can_layer_use_implicit_mask(model, hparams, tk, tv, v_trans, layer.is_k_eq_v, layer.il, probe_dev)) {
+                ok = false;
+                break;
+            }
+        }
+        use_implicit_mask = ok;
+        if (use_implicit_mask) {
+            LLAMA_LOG_INFO("%s: implicit causal mask enabled (replacing dense KQ_mask)\n", __func__);
+        }
     }
 
     if (reuse) {
@@ -1615,6 +1685,10 @@ bool llama_kv_cache::has_any_k_eq_v() const {
     return false;
 }
 
+bool llama_kv_cache::can_use_implicit_mask() const {
+    return use_implicit_mask;
+}
+
 ggml_tensor * llama_kv_cache::get_k_norm(int32_t il) const {
     const int32_t ikv = map_layer_ids.at(il);
     return layers[ikv].k_norm;
@@ -2096,15 +2170,9 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 
         const uint32_t n_tokens = ubatch->n_tokens;
 
-        const int64_t n_kv     = dst->ne[0];
         const int64_t n_stream = dst->ne[3]; // num streams in the current ubatch
 
         GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
-
-        if (rows) {
-            GGML_ASSERT(attn_mask.rows->ne[0] == n_kv && attn_mask.rows->ne[1] == n_stream);
-        }
-
         GGML_ASSERT(n_tokens%n_stream == 0);
 
         // n_tps == n_tokens_per_stream
@@ -2117,6 +2185,89 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         }
         if (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY) {
             causal_attn = swa_type != LLAMA_SWA_TYPE_NONE;
+        }
+
+        if (dst->type == GGML_TYPE_I32) {
+            GGML_ASSERT(rows == nullptr);
+            GGML_ASSERT(dst->ne[0] == 2 && dst->ne[2] == 1);
+
+            const int64_t n_kv_cur = attn_mask.n_kv;
+            GGML_ASSERT(dst->ne[1] == n_kv_cur + n_tps);
+
+            uint32_t seq_first[32];
+            if (attn_mask.block_uniform) {
+                std::fill(seq_first, seq_first + 32, n_tokens);
+                for (uint32_t i = 0; i < n_tokens; ++i) {
+                    const llama_seq_id seq_id = ubatch->seq_id[i][0];
+                    GGML_ASSERT(seq_id >= 0 && seq_id < 32);
+                    seq_first[seq_id] = std::min(seq_first[seq_id], i);
+                }
+            }
+
+            int32_t * data = (int32_t *) dst->data;
+            const int64_t stride_s = (n_kv_cur + n_tps) * 2;
+
+            for (int64_t s = 0; s < n_stream; ++s) {
+                int32_t * dst_s = data + s * stride_s;
+
+                uint32_t active_seqs = 0;
+                for (int64_t ii = 0; ii < n_tps; ++ii) {
+                    const uint32_t i = (uint32_t) (s * n_tps + ii);
+                    const llama_seq_id seq_id = ubatch->seq_id[i][0];
+                    GGML_ASSERT(seq_id >= 0 && seq_id < 32);
+                    active_seqs |= (1u << seq_id);
+                }
+
+                const llama_seq_id first_seq = ubatch->seq_id[s * n_tps][0];
+                const auto & cells = v_cells.at(seq_to_stream[first_seq]);
+
+                if ((active_seqs & (active_seqs - 1u)) == 0u) {
+                    for (int64_t j = 0; j < n_kv_cur; ++j) {
+                        if (cells.is_empty(j) || !cells.seq_has(j, first_seq)) {
+                            dst_s[2 * j + 0] = 0;
+                            dst_s[2 * j + 1] = 0;
+                        } else {
+                            dst_s[2 * j + 0] = cells.pos_get(j);
+                            dst_s[2 * j + 1] = (int32_t) active_seqs;
+                        }
+                    }
+                } else {
+                    for (int64_t j = 0; j < n_kv_cur; ++j) {
+                        if (cells.is_empty(j)) {
+                            dst_s[2 * j + 0] = 0;
+                            dst_s[2 * j + 1] = 0;
+                        } else {
+                            dst_s[2 * j + 0] = cells.pos_get(j);
+                            const auto & seqs = cells.seq_get_all(j);
+                            uint32_t m = 0;
+                            uint32_t rem = active_seqs;
+                            for (uint32_t sid = 0; rem != 0u; ++sid, rem >>= 1) {
+                                if ((rem & 1u) && seqs.test(sid)) {
+                                    m |= (1u << sid);
+                                }
+                            }
+                            dst_s[2 * j + 1] = (int32_t) m;
+                        }
+                    }
+                }
+
+                int32_t * dst_q = dst_s + 2 * n_kv_cur;
+                for (int64_t ii = 0; ii < n_tps; ++ii) {
+                    const uint32_t i = (uint32_t) (s * n_tps + ii);
+                    const llama_seq_id seq_id = ubatch->seq_id[i][0];
+                    const uint32_t iq = attn_mask.block_uniform ? seq_first[seq_id] : i;
+                    dst_q[2 * ii + 0] = causal_attn ? ubatch->pos[iq] : INT32_MAX;
+                    dst_q[2 * ii + 1] = (int32_t) (1u << seq_id);
+                }
+            }
+
+            return;
+        }
+
+        const int64_t n_kv = dst->ne[0];
+
+        if (rows) {
+            GGML_ASSERT(attn_mask.rows->ne[0] == n_kv && attn_mask.rows->ne[1] == n_stream);
         }
 
         //const int64_t t_start = ggml_time_us();
@@ -3405,6 +3556,10 @@ bool llama_kv_cache_context::is_k_eq_v(int32_t il) const {
 
 bool llama_kv_cache_context::has_any_k_eq_v() const {
     return kv->has_any_k_eq_v();
+}
+
+bool llama_kv_cache_context::can_use_implicit_mask() const {
+    return kv->can_use_implicit_mask();
 }
 
 ggml_tensor * llama_kv_cache_context::get_k_norm(int32_t il) const {
