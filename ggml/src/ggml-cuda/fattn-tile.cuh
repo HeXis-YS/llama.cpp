@@ -572,6 +572,29 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     static_assert(cpw % KQ_cs == 0, "bad KQ_cs");
     const int k_VKQ_sup = k_VKQ_max - k_VKQ_0; // k supremum, only smaller k values have valid KV data
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+    if constexpr (DKQ == 256 && DV == 256 && !bias_indexed && !use_sparse && std::is_same_v<T_K, half2> && std::is_same_v<T_V, half2>) {
+        if (mask && slope > 0.0f) {
+            bool any_valid = false;
+#pragma unroll
+            for (int jc0 = 0; jc0 < cpw; ++jc0) {
+                // Ignore wrapped Q columns that have no output.
+                const int j = col_Q_0 + (jc0 + (threadIdx.y / np)*cpw)/ncols2;
+#pragma unroll
+                for (int i0 = 0; i0 < nbatch_fa; i0 += np*warp_size) {
+                    const int i = i0 + (threadIdx.y % np)*warp_size + threadIdx.x;
+                    if (j < int(ne01.z) && (!oob_check || i < k_VKQ_sup)) {
+                        any_valid |= __half_as_ushort(mask[int64_t(j)*stride_mask + k_VKQ_0 + i]) != 0xfc00;
+                    }
+                }
+            }
+            if (!__syncthreads_or(any_valid)) {
+                return;
+            }
+        }
+    }
+#endif
+
     float KQ_max_new[cpw];
 #pragma unroll
     for (int jc0 = 0; jc0 < cpw; ++jc0) {
