@@ -546,6 +546,82 @@ static __global__ void mul_mat_vec_f_bf16_warp_rows(
 }
 #endif // !defined(GGML_USE_HIP)
 
+#if (defined(GGML_USE_CUDA) || defined(__CUDACC__)) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static __device__ __forceinline__ float2 mmvf_unpack_bf16x2(const uint32_t u) {
+    return make_float2(__uint_as_float(u << 16), __uint_as_float(u & 0xffff0000u));
+}
+
+template <int ncols_dst>
+static __global__ void __launch_bounds__(256) mul_mat_vec_f_bf16_pascal(
+        const nv_bfloat16 * GGML_CUDA_RESTRICT x, const float * GGML_CUDA_RESTRICT y, float * GGML_CUDA_RESTRICT dst,
+        const int ncols2, const int64_t nrows, const int64_t stride_row, const int64_t stride_col_y2, const int64_t stride_col_dst,
+        const uint3 channel_ratio, const int64_t stride_channel_x, const int64_t stride_channel_y, const int64_t stride_channel_dst,
+        const uint3 sample_ratio, const int64_t stride_sample_x, const int64_t stride_sample_y, const int64_t stride_sample_dst) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    const int tid = threadIdx.x;
+    const int nwarps = blockDim.x/warp_size;
+    const int64_t row = 2*int64_t(blockIdx.x);
+    const bool has_row1 = row + 1 < nrows;
+    const int channel_x = fastdiv(blockIdx.y, channel_ratio);
+    const int sample_x  = fastdiv(blockIdx.z, sample_ratio);
+
+    ggml_cuda_pdl_sync();
+    x   += sample_x*stride_sample_x   + channel_x*stride_channel_x   + row*stride_row;
+    y   += blockIdx.z*stride_sample_y + blockIdx.y*stride_channel_y;
+    dst += blockIdx.z*stride_sample_dst + blockIdx.y*stride_channel_dst + row;
+
+    const uint32_t * x2 = (const uint32_t *) x;
+    const float2   * y2 = (const float2 *) y;
+    float sumf[2][ncols_dst] = {};
+    for (int col2 = tid; col2 < ncols2; col2 += blockDim.x) {
+        const float2 tmpx0 = mmvf_unpack_bf16x2(x2[col2]);
+        const float2 tmpx1 = has_row1 ? mmvf_unpack_bf16x2(x2[stride_row/2 + col2]) : make_float2(0.0f, 0.0f);
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            const float2 tmpy = y2[j*stride_col_y2 + col2];
+            ggml_cuda_mad(sumf[0][j], tmpx0.x, tmpy.x);
+            ggml_cuda_mad(sumf[0][j], tmpx0.y, tmpy.y);
+            ggml_cuda_mad(sumf[1][j], tmpx1.x, tmpy.x);
+            ggml_cuda_mad(sumf[1][j], tmpx1.y, tmpy.y);
+        }
+    }
+
+    ggml_cuda_pdl_lc();
+    extern __shared__ float partials[];
+    // Keep all warp sums until the first warp has read both rows.
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            sumf[r][j] = warp_reduce_sum<warp_size, false>(sumf[r][j]);
+            if (nwarps > 1 && tid % warp_size == 0) {
+                partials[(r*ncols_dst + j)*nwarps + tid/warp_size] = sumf[r][j];
+            }
+        }
+    }
+    if (nwarps > 1) {
+        __syncthreads();
+        if (tid >= warp_size) {
+            return;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            float value = sumf[r][j];
+            if (nwarps > 1) {
+                value = tid < nwarps ? partials[(r*ncols_dst + j)*nwarps + tid] : 0.0f;
+                value = warp_reduce_sum<warp_size, false>(value);
+            }
+            if (tid == j && (r == 0 || has_row1)) {
+                dst[j*stride_col_dst + r] = value;
+            }
+        }
+    }
+}
+#endif
+
 template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false, typename T_y = float,
     typename T_dst = float>
 static void mul_mat_vec_f_switch_fusion(
@@ -639,6 +715,25 @@ void launch_mul_mat_vec_f_cuda(
 #endif // !defined(GGML_USE_HIP)
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
+
+#if (defined(GGML_USE_CUDA) || defined(__CUDACC__)) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (ncols_dst >= 2 && ncols_dst <= 8 && !is_multi_token_id && std::is_same_v<T, nv_bfloat16> &&
+                  std::is_same_v<T_y, float> && std::is_same_v<T_dst, float>) {
+        const int cc = ggml_cuda_info().devices[device].cc;
+        if (cc >= GGML_CUDA_CC_PASCAL && cc < GGML_CUDA_CC_VOLTA && !ids && !has_fusion &&
+                !fusion.x_scale && !fusion.gate_scale) {
+            const int nwarps = block_size_best / warp_size;
+            const size_t shmem = nwarps > 1 ? 2*ncols_dst*nwarps*sizeof(float) : 0;
+            const ggml_cuda_kernel_launch_params launch_params = {
+                dim3((nrows + 1)/2, nchannels_dst, nsamples_or_ntokens), dim3(block_size_best, 1, 1), shmem, stream};
+            ggml_cuda_kernel_launch(mul_mat_vec_f_bf16_pascal<ncols_dst>, launch_params,
+                x, y, dst, ncols/2, nrows, stride_row, stride_col_y/2, stride_col_dst,
+                channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst);
+            return;
+        }
+    }
+#endif
 
     const int nbytes_shared = warp_size*sizeof(float) + (has_fusion ? warp_size*sizeof(float) : 0);
     const dim3 block_nums(nrows, nchannels_dst, nsamples_or_ntokens);
