@@ -10,7 +10,7 @@
 
 // Direct BF16 tile FlashAttention kernel for Pascal (sm_61/sm_62), D=512, GQA (ncols2 >= 2).
 // Reads BF16 directly into FP32 registers (single bit-shift, no temporary BF16->FP16 conversion).
-// Keeps Q in warp registers so total shared memory stays under 24 KiB (2 blocks/SM for ncols <= 16).
+// Keeps Q in warp registers and uses at most 24 KiB of shared memory.
 // When use_k_eq_v is true, loads shared V once per tile and reconstructs rotated K on the fly.
 
 struct fattn_bf16_d512_k_eq_v_rope {
@@ -27,12 +27,12 @@ struct fattn_bf16_d512_k_eq_v_rope {
 
 template <bool use_k_eq_v>
 struct fattn_bf16_d512_k_eq_v_smem {
-    float4 K_rope_f32[1][1];
+    float2 K_rope_f32[1][1];
 };
 
 template <>
 struct fattn_bf16_d512_k_eq_v_smem<true> {
-    float4 K_rope_f32[16][33]; // 128 rotated dims (0..63 and 256..319) as 32 float4 + 1 pad
+    float2 K_rope_f32[16][64]; // dims 0..63 and 256..319
 };
 
 static constexpr __host__ __device__ int fattn_tile_bf16_d512_nwarps(const int ncols) {
@@ -48,11 +48,16 @@ static __device__ __forceinline__ void fattn_tile_bf16_d512_load_kv(
         const uint4 * __restrict__ kv_base,
         const int stride_kv,
         const int k_base,
-        uint4 (&kv_bf16)[16][65]) {
+        const int nrows,
+        uint4 (&kv_bf16)[16][64]) {
     const int tx = threadIdx.x;
 #pragma unroll
     for (int r0 = 0; r0 < 16; r0 += nwarps) {
         const int row = r0 + threadIdx.y;
+        if (row >= nrows) {
+            kv_bf16[row][tx] = kv_bf16[row][32 + tx] = make_uint4(0, 0, 0, 0);
+            continue;
+        }
         const uint4 * row_u4 = kv_base + int64_t(k_base + row) * stride_kv;
         kv_bf16[row][tx]      = row_u4[tx];
         kv_bf16[row][32 + tx] = row_u4[32 + tx];
@@ -69,9 +74,9 @@ static __device__ __forceinline__ void fattn_tile_bf16_d512_load_v_and_rope(
         const float kn0_0, const float kn0_1,
         const float kn1_0, const float kn1_1,
         const float ifreq_0, const float ifreq_1,
-        uint4 (&kv_bf16)[16][65],
-        float4 (&k_rope_f32)[16][33]) {
-    constexpr int warp_size = 32;
+        const int nrows,
+        uint4 (&kv_bf16)[16][64],
+        float2 (&k_rope_f32)[16][64]) {
     const int tx = threadIdx.x;
     const bool use_yarn  = k_eq_v.ext_factor != 0.0f;
     const float inv_corr = use_yarn ? (1.0f / fmaxf(0.001f, k_eq_v.corr_dim1 - k_eq_v.corr_dim0)) : 0.0f;
@@ -80,6 +85,11 @@ static __device__ __forceinline__ void fattn_tile_bf16_d512_load_v_and_rope(
 #pragma unroll
     for (int r0 = 0; r0 < 16; r0 += nwarps) {
         const int row = r0 + threadIdx.y;
+        if (row >= nrows) {
+            kv_bf16[row][tx] = kv_bf16[row][32 + tx] = make_uint4(0, 0, 0, 0);
+            k_rope_f32[row][tx] = k_rope_f32[row][32 + tx] = make_float2(0.0f, 0.0f);
+            continue;
+        }
         const uint4 * row_u4 = v_base + int64_t(k_base + row) * stride_v;
         kv_bf16[row][tx]      = row_u4[tx];
         kv_bf16[row][32 + tx] = row_u4[32 + tx];
@@ -122,18 +132,9 @@ static __device__ __forceinline__ void fattn_tile_bf16_d512_load_v_and_rope(
             const float k0 = v0 * cos_t - v1 * sin_t;
             const float k1 = v0 * sin_t + v1 * cos_t;
 
-            const float k0_1 = ggml_cuda_shfl_xor(k0,   1, warp_size);
-            const float k0_2 = ggml_cuda_shfl_xor(k0,   2, warp_size);
-            const float k0_3 = ggml_cuda_shfl_xor(k0_1, 2, warp_size);
-
-            const float k1_1 = ggml_cuda_shfl_xor(k1,   1, warp_size);
-            const float k1_2 = ggml_cuda_shfl_xor(k1,   2, warp_size);
-            const float k1_3 = ggml_cuda_shfl_xor(k1_1, 2, warp_size);
-
-            if ((tx & 3) == 0) {
-                k_rope_f32[row][pg * 8 + (tx >> 2)]      = make_float4(k0, k0_1, k0_2, k0_3);
-                k_rope_f32[row][16 + pg * 8 + (tx >> 2)] = make_float4(k1, k1_1, k1_2, k1_3);
-            }
+            float * dst = reinterpret_cast<float *>(k_rope_f32[row]);
+            dst[pg * 32 + tx] = k0;
+            dst[64 + pg * 32 + tx] = k1;
         }
     }
 }
@@ -174,7 +175,6 @@ static __global__ void flash_attn_tile_bf16_d512(
     const int tx      = threadIdx.x;
     const int ty      = threadIdx.y;
     const int row     = tx & 15;
-    const int half_id = tx >> 4; // 0 -> dims 0..255, 1 -> dims 256..511
     const int col_Q_0 = blockIdx.x * ncols1;
 
     const int sequence  = blockIdx.z / (ne02 / ncols2);
@@ -188,8 +188,8 @@ static __global__ void flash_attn_tile_bf16_d512(
     const int2     * mask_i32_s = mask_i32_ptr ? mask_i32_ptr + s33 * (sequence % ne33) : nullptr;
     const int2     * mask_q_ptr = mask_i32_s ? mask_i32_s + ne11 : nullptr;
 
-    // 128-bit vectorized shared memory (+1 pad per row eliminates bank conflicts with LDS.128).
-    __shared__ uint4 KV_bf16[nbatch_fa][65];
+    // Each warp reads consecutive words within one row.
+    __shared__ uint4 KV_bf16[nbatch_fa][64];
     __shared__ fattn_bf16_d512_k_eq_v_smem<use_k_eq_v> k_eq_v_smem;
 
     float2 Q_r[cpw][8];
@@ -223,7 +223,7 @@ static __global__ void flash_attn_tile_bf16_d512(
         }
     }
 
-    // Load Q into warp registers (half_id=0 holds dims 0..255, half_id=1 holds dims 256..511).
+    // Each lane owns one pair in each group of 64 dimensions.
 #pragma unroll
     for (int jc0 = 0; jc0 < cpw; ++jc0) {
         const int jc = ty * cpw + jc0;
@@ -233,13 +233,13 @@ static __global__ void flash_attn_tile_bf16_d512(
 
 #pragma unroll
         for (int p = 0; p < 8; ++p) {
-            const int idx_f2 = half_id * 128 + p * 16 + row;
+            const int idx_f2 = p * warp_size + tx;
             float2 q = Q_col[idx_f2];
             q.x *= scale;
             q.y *= scale;
             if constexpr (use_k_eq_v) {
-                // Fold k_norm into Q for unrotated dims (p = 2..7 -> dims 64..255 and 320..511).
-                if (p >= 2) {
+                // Only groups 0 and 4 are rotated.
+                if (p != 0 && p != 4) {
                     const int d = idx_f2 * 2;
                     q.x *= k_eq_v.k_norm[d + 0];
                     q.y *= k_eq_v.k_norm[d + 1];
@@ -259,115 +259,83 @@ static __global__ void flash_attn_tile_bf16_d512(
         }
     }
 
-    const int k_VKQ_max = KV_max_ptr ? KV_max_ptr[sequence * gridDim.x + blockIdx.x] : ne11;
+    const int k_VKQ_max = KV_max_ptr ? min(ne11, KV_max_ptr[sequence * gridDim.x + blockIdx.x]) : ne11;
     const int32_t * k_pos_seq = use_k_eq_v ? (k_eq_v.k_pos + int64_t(sequence) * k_eq_v.s_k_pos) : nullptr;
 
     for (int k_VKQ_0 = blockIdx.y * nbatch_fa; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y * nbatch_fa) {
+        const int nrows = min(nbatch_fa, k_VKQ_max - k_VKQ_0);
+        const int2 km = mask_i32_s && row < nrows ? mask_i32_s[k_VKQ_0 + row] : make_int2(0, 0);
+        float bias[cpw];
+        bool any_valid = false;
+#pragma unroll
+        for (int jc0 = 0; jc0 < cpw; ++jc0) {
+            const int j = col_Q_0 + (ty * cpw + jc0) / ncols2;
+            float b = -INFINITY;
+            if (row < nrows && j < int(ne01.z)) {
+                if (mask_i32_s) {
+                    const int2 qm = q_meta[jc0];
+                    b = (km.y & qm.y) != 0 && km.x <= qm.x ? 0.0f : -INFINITY;
+                } else {
+                    b = maskh ? __half2float(maskh[int64_t(j) * s31 + k_VKQ_0 + row]) : 0.0f;
+                }
+            }
+            bias[jc0] = b;
+            any_valid |= b != -INFINITY;
+        }
+        // Physical slots can be unordered. All warps must agree before skipping the tile.
+        if ((maskh || mask_i32_s) && !__syncthreads_or(any_valid)) {
+            continue;
+        }
+
         // 1. Load 16 rows of K (or shared V + fused rotated K reconstruction in FP32 when use_k_eq_v).
         if constexpr (use_k_eq_v) {
             fattn_tile_bf16_d512_load_v_and_rope<nwarps>(
                 V_u4, s21, k_VKQ_0, k_pos_seq, k_eq_v,
                 kn0_0, kn0_1, kn1_0, kn1_1, ifreq_0, ifreq_1,
-                KV_bf16, k_eq_v_smem.K_rope_f32);
+                nrows, KV_bf16, k_eq_v_smem.K_rope_f32);
         } else {
-            fattn_tile_bf16_d512_load_kv<nwarps>(K_u4, s11, k_VKQ_0, KV_bf16);
+            fattn_tile_bf16_d512_load_kv<nwarps>(K_u4, s11, k_VKQ_0, nrows, KV_bf16);
         }
         __syncthreads();
 
-        // 2. KQ = K @ Q in exact FP32 using 128-bit shared loads (2 lanes per KV row, each covers 256 dims).
-        float KQ_acc[cpw];
-#pragma unroll
-        for (int jc0 = 0; jc0 < cpw; ++jc0) {
-            KQ_acc[jc0] = 0.0f;
-        }
-
-        const uint4 * kv_row = &KV_bf16[row][half_id * 32];
-        if constexpr (use_k_eq_v) {
-            const float4 * k_rope_row = &k_eq_v_smem.K_rope_f32[row][half_id * 16];
-#pragma unroll
-            for (int p = 0; p < 2; ++p) {
-#pragma unroll
-                for (int s2 = 0; s2 < 8; ++s2) {
-                    const float4 kv4 = k_rope_row[p * 8 + s2];
-#pragma unroll
-                    for (int jc0 = 0; jc0 < cpw; ++jc0) {
-                        const float q0 = ggml_cuda_shfl(Q_r[jc0][p].x, s2 * 2 + 0, 16);
-                        const float q1 = ggml_cuda_shfl(Q_r[jc0][p].y, s2 * 2 + 0, 16);
-                        const float q2 = ggml_cuda_shfl(Q_r[jc0][p].x, s2 * 2 + 1, 16);
-                        const float q3 = ggml_cuda_shfl(Q_r[jc0][p].y, s2 * 2 + 1, 16);
-                        KQ_acc[jc0] = fmaf(kv4.x, q0, KQ_acc[jc0]);
-                        KQ_acc[jc0] = fmaf(kv4.y, q1, KQ_acc[jc0]);
-                        KQ_acc[jc0] = fmaf(kv4.z, q2, KQ_acc[jc0]);
-                        KQ_acc[jc0] = fmaf(kv4.w, q3, KQ_acc[jc0]);
-                    }
-                }
-            }
+        // 2. Reduce each dot across the warp. Both half-warps keep one score per lane.
+        float KQ_acc[cpw] = {};
 #pragma unroll 2
-            for (int p = 2; p < 8; ++p) {
+        for (int k = 0; k < nbatch_fa; ++k) {
+            const uint32_t * kv = reinterpret_cast<const uint32_t *>(KV_bf16[k]);
+            float dot[cpw] = {};
 #pragma unroll
-                for (int s4 = 0; s4 < 4; ++s4) {
-                    const uint4 kp4 = kv_row[p * 4 + s4];
-                    const uint32_t kps[4] = { kp4.x, kp4.y, kp4.z, kp4.w };
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const int s = s4 * 4 + i;
-                        const float k0 = __uint_as_float(kps[i] << 16);
-                        const float k1 = __uint_as_float(kps[i] & 0xFFFF0000u);
-#pragma unroll
-                        for (int jc0 = 0; jc0 < cpw; ++jc0) {
-                            const float q0 = ggml_cuda_shfl(Q_r[jc0][p].x, s, 16);
-                            const float q1 = ggml_cuda_shfl(Q_r[jc0][p].y, s, 16);
-                            KQ_acc[jc0] = fmaf(k0, q0, KQ_acc[jc0]);
-                            KQ_acc[jc0] = fmaf(k1, q1, KQ_acc[jc0]);
-                        }
-                    }
-                }
-            }
-        } else {
-#pragma unroll 2
             for (int p = 0; p < 8; ++p) {
+                float2 key;
+                if (use_k_eq_v && (p == 0 || p == 4)) {
+                    key = k_eq_v_smem.K_rope_f32[k][(p / 4) * warp_size + tx];
+                } else {
+                    const uint32_t bits = kv[p * warp_size + tx];
+                    key = make_float2(__uint_as_float(bits << 16), __uint_as_float(bits & 0xFFFF0000u));
+                }
 #pragma unroll
-                for (int s4 = 0; s4 < 4; ++s4) {
-                    const uint4 kp4 = kv_row[p * 4 + s4];
-                    const uint32_t kps[4] = { kp4.x, kp4.y, kp4.z, kp4.w };
+                for (int jc0 = 0; jc0 < cpw; ++jc0) {
+                    dot[jc0] = fmaf(key.x, Q_r[jc0][p].x, dot[jc0]);
+                    dot[jc0] = fmaf(key.y, Q_r[jc0][p].y, dot[jc0]);
+                }
+            }
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const int s = s4 * 4 + i;
-                        const float k0 = __uint_as_float(kps[i] << 16);
-                        const float k1 = __uint_as_float(kps[i] & 0xFFFF0000u);
-#pragma unroll
-                        for (int jc0 = 0; jc0 < cpw; ++jc0) {
-                            const float q0 = ggml_cuda_shfl(Q_r[jc0][p].x, s, 16);
-                            const float q1 = ggml_cuda_shfl(Q_r[jc0][p].y, s, 16);
-                            KQ_acc[jc0] = fmaf(k0, q0, KQ_acc[jc0]);
-                            KQ_acc[jc0] = fmaf(k1, q1, KQ_acc[jc0]);
-                        }
-                    }
+            for (int jc0 = 0; jc0 < cpw; ++jc0) {
+                const float score = warp_reduce_sum<warp_size>(dot[jc0]);
+                if (row == k) {
+                    KQ_acc[jc0] = score;
                 }
             }
         }
 
-        // 3. Reduce halves, apply softcap/mask, online softmax, and rescale VKQ.
-        const int2 km = mask_i32_s ? mask_i32_s[k_VKQ_0 + row] : make_int2(0, 0);
+        // 3. Apply softcap and mask before the online softmax.
         float KQ_reg[cpw];
 #pragma unroll
         for (int jc0 = 0; jc0 < cpw; ++jc0) {
-            KQ_acc[jc0] += ggml_cuda_shfl_xor(KQ_acc[jc0], 16, warp_size);
-
-            const int jc = ty * cpw + jc0;
-            const int j  = fastmodulo(col_Q_0 + jc / ncols2, ne01);
-
             if constexpr (use_logit_softcap) {
                 KQ_acc[jc0] = logit_softcap * tanhf(KQ_acc[jc0]);
             }
-
-            if (mask_i32_s) {
-                if (((uint32_t) km.y & (uint32_t) q_meta[jc0].y) == 0u || km.x > q_meta[jc0].x) {
-                    KQ_acc[jc0] = -INFINITY;
-                }
-            } else if (maskh) {
-                KQ_acc[jc0] += __half2float(maskh[int64_t(j) * s31 + k_VKQ_0 + row]);
-            }
+            KQ_acc[jc0] = bias[jc0] == -INFINITY ? -INFINITY : KQ_acc[jc0] + bias[jc0];
 
             float KQ_max_new = fmaxf(KQ_max[jc0], KQ_acc[jc0] + FATTN_KQ_MAX_OFFSET);
             KQ_max_new = warp_reduce_max<16>(KQ_max_new);
@@ -388,7 +356,7 @@ static __global__ void flash_attn_tile_bf16_d512(
         // 4. Load 16 rows of V into shared memory (already resident when use_k_eq_v).
         if constexpr (!use_k_eq_v) {
             __syncthreads();
-            fattn_tile_bf16_d512_load_kv<nwarps>(V_u4, s21, k_VKQ_0, KV_bf16);
+            fattn_tile_bf16_d512_load_kv<nwarps>(V_u4, s21, k_VKQ_0, nrows, KV_bf16);
             __syncthreads();
         }
 
