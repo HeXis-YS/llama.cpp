@@ -2913,6 +2913,20 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     return GGML_STATUS_SUCCESS;
 }
 
+static void ggml_backend_meta_free_temp_buffers(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_meta(backend));
+    ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
+    for (auto & bcj : backend_ctx->backend_configs) {
+        ggml_backend_synchronize(bcj.backend);
+        for (auto & buf : bcj.bufs) {
+            buf.reset();
+        }
+        ggml_backend_free_temp_buffers(bcj.backend);
+    }
+    backend_ctx->max_tmp_size = 0;
+    backend_ctx->uid = 0;
+}
+
 static const ggml_backend_i ggml_backend_meta_i = {
     /* .get_name                = */ ggml_backend_meta_get_name,
     /* .free                    = */ ggml_backend_meta_free,
@@ -2930,6 +2944,7 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .event_record            = */ nullptr,
     /* .event_wait              = */ nullptr,
     /* .graph_optimize          = */ nullptr,
+    /* .free_temp_buffers       = */ ggml_backend_meta_free_temp_buffers,
 };
 
 bool ggml_backend_is_meta(ggml_backend_t backend) {

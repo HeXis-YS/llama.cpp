@@ -65,6 +65,7 @@ struct mtmd_backends {
     ~mtmd_backends();
 
     std::map<ggml_backend_dev_t, size_t> get_mem_compute() const;
+    void free_compute_buffers();
 
     mtmd_backends(const mtmd_backends &) = delete;
     mtmd_backends & operator=(const mtmd_backends &) = delete;

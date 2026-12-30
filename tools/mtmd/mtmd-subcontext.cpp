@@ -172,6 +172,13 @@ std::map<ggml_backend_dev_t, size_t> mtmd_backends::get_mem_compute() const {
     return res;
 }
 
+void mtmd_backends::free_compute_buffers() {
+    if (sched) {
+        ggml_backend_sched_free_buffers(sched.get());
+        last_graph_sig = 0;
+    }
+}
+
 mtmd_subcontext::mtmd_subcontext(const mtmd_model & model, mtmd_backends & backends, const mtmd_subctx_params & params) :
         model(model),
         backends(backends),

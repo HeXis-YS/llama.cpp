@@ -791,6 +791,15 @@ void ggml_backend_synchronize(ggml_backend_t backend) {
     backend->iface.synchronize(backend);
 }
 
+void ggml_backend_free_temp_buffers(ggml_backend_t backend) {
+    GGML_ASSERT(backend);
+    if (backend->iface.free_temp_buffers == NULL) {
+        return;
+    }
+
+    backend->iface.free_temp_buffers(backend);
+}
+
 ggml_backend_graph_plan_t ggml_backend_graph_plan_create(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     GGML_ASSERT(backend);
     GGML_ASSERT(backend->iface.graph_plan_create != NULL);
@@ -2636,6 +2645,16 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
         sched->is_reset = true;
     }
     sched->is_alloc = false;
+}
+
+void ggml_backend_sched_free_buffers(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    ggml_backend_sched_synchronize(sched);
+    ggml_backend_sched_reset(sched);
+    ggml_gallocr_free_buffers(sched->galloc);
+    for (int i = 0; i < sched->n_backends; i++) {
+        ggml_backend_free_temp_buffers(sched->backends[i]);
+    }
 }
 
 void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes) {

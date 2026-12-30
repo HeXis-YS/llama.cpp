@@ -586,6 +586,11 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         }
     }
 
+    void clear() override {
+        clear_pool();
+        invalidate_cuda_graphs();
+    }
+
     // captured CUDA graphs can still use freed buffers, so they must be captured again
     void invalidate_cuda_graphs() {
 #ifdef USE_CUDA_GRAPH
@@ -707,15 +712,31 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
 
     ~ggml_cuda_pool_vmm() {
         if (pool_addr != 0) {
+            if (pool_size > 0) {
 #if defined(GGML_USE_HIP)
-            // Workaround for https://github.com/ROCm/ROCR-Runtime/issues/285
+                // Workaround for https://github.com/ROCm/ROCR-Runtime/issues/285
+                for (std::pair<CUdeviceptr, size_t> & mapping : mappings) {
+                    CU_CHECK(cuMemUnmap(mapping.first, mapping.second));
+                }
+#else
+                CU_CHECK(cuMemUnmap(pool_addr, pool_size));
+#endif
+            }
+            CU_CHECK(cuMemAddressFree(pool_addr, max_size));
+        }
+    }
+
+    void clear() override {
+        if (pool_addr != 0 && pool_size > 0 && pool_used == 0) {
+#if defined(GGML_USE_HIP)
             for (std::pair<CUdeviceptr, size_t> & mapping : mappings) {
                 CU_CHECK(cuMemUnmap(mapping.first, mapping.second));
             }
+            mappings.clear();
 #else
             CU_CHECK(cuMemUnmap(pool_addr, pool_size));
 #endif
-            CU_CHECK(cuMemAddressFree(pool_addr, max_size));
+            pool_size = 0;
         }
     }
 
@@ -3257,6 +3278,21 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     }
 }
 
+static void ggml_backend_cuda_free_temp_buffers(ggml_backend_t backend) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_backend_cuda_synchronize(backend);
+#ifdef USE_CUDA_GRAPH
+    cuda_ctx->cuda_graphs.clear();
+#endif // USE_CUDA_GRAPH
+    for (int id = 0; id < GGML_CUDA_MAX_DEVICES; ++id) {
+        for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+            if (cuda_ctx->pools[id][s] != nullptr) {
+                cuda_ctx->pools[id][s]->clear();
+            }
+        }
+    }
+}
+
 static const ggml_backend_i ggml_backend_cuda_interface = {
     /* .get_name                = */ ggml_backend_cuda_get_name,
     /* .free                    = */ ggml_backend_cuda_free,
@@ -3274,6 +3310,7 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
     /* .event_record            = */ ggml_backend_cuda_event_record,
     /* .event_wait              = */ ggml_backend_cuda_event_wait,
     /* .graph_optimize          = */ ggml_backend_cuda_graph_optimize,
+    /* .free_temp_buffers       = */ ggml_backend_cuda_free_temp_buffers,
 };
 
 static ggml_guid_t ggml_backend_cuda_guid() {

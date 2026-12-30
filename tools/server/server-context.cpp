@@ -927,7 +927,11 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
     // TODO @ngxson : move this log line to debug when it become more stable
     SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
 
+    // release main model compute buffers during media encode so both never coexist in VRAM
+    llama_free_compute_buffers(slot.ctx_tgt);
+    llama_free_compute_buffers(slot.ctx_dft);
     res = mtmd_batch_encode(mbatch.get());
+    mtmd_free_compute_buffers(mctx);
     if (res != 0) {
         SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
         return -1;
@@ -1452,11 +1456,15 @@ private:
                 }
             }
 
+            // release main model compute buffers before mmproj warmup so both never coexist in VRAM
+            llama_free_compute_buffers(ctx_tgt);
+            llama_free_compute_buffers(ctx_dft);
             mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
             if (mctx == nullptr) {
                 SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
                 return false;
             }
+            mtmd_free_compute_buffers(mctx);
             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
 
             init_opt.video_params.fps_target = params_base.video_fps;

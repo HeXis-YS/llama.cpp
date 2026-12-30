@@ -1139,6 +1139,30 @@ void llama_context::sched_reserve() {
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
 }
 
+void llama_context::free_compute_buffers() {
+    if (!sched || sched_child) {
+        return;
+    }
+    if (moe_cache && moe_cache->borrow_active()) {
+        return;
+    }
+
+    sched_sync_family();
+    ggml_backend_sched_free_buffers(sched.get());
+
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
+    gf_res_prev_active = nullptr;
+
+    for (llama_context * child : ctx_children) {
+        for (auto & res : child->gf_res_prev) {
+            res->reset();
+        }
+        child->gf_res_prev_active = nullptr;
+    }
+}
+
 void llama_context::synchronize() {
     if (!sched) {
         return;
@@ -5019,6 +5043,12 @@ bool llama_get_causal_attn(const llama_context * ctx) {
 
 void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
+}
+
+void llama_free_compute_buffers(llama_context * ctx) {
+    if (ctx != nullptr) {
+        ctx->free_compute_buffers();
+    }
 }
 
 float * llama_get_logits(llama_context * ctx) {

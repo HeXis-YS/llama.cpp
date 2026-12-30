@@ -1805,6 +1805,12 @@ void mtmd_free(mtmd_context * ctx) {
     delete ctx;
 }
 
+void mtmd_free_compute_buffers(mtmd_context * ctx) {
+    if (ctx != nullptr && ctx->backends) {
+        ctx->backends->free_compute_buffers();
+    }
+}
+
 std::vector<std::vector<const mtmd_bitmap *>> mtmd_group_mergeable_bitmaps(std::vector<mtmd_internal_part> & parts, int n_merge) {
     std::vector<std::vector<const mtmd_bitmap *>> output;
     for (size_t i = 0; i < parts.size(); i++) {
