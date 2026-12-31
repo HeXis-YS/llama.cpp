@@ -5,6 +5,7 @@
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
 #include "fattn-common.cuh"
+#include "fattn-tile-f16-d72.cuh"
 
 // nbatch_fa == number of KQ rows to process per iteration
 // nbatch_K == number of K columns to load in parallel for KQ calculation
@@ -1247,6 +1248,17 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
 #else
     constexpr int max_cols = DKQ <= 256 ? 32 : 16;
 #endif // GGML_USE_HIP
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (DKQ == 72 && DV == 72 && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 &&
+                  ncols2 == 1 && !use_logit_softcap && !bias_indexed && !use_kv_rows) {
+        if (cc == GGML_CUDA_CC_DP4A && Q->ne[1] > 32) {
+            fattn_kernel_t fattn_kernel = flash_attn_tile_f16_d72;
+            launch_fattn<72, 64, 1, half2, half2>(ctx, dst, fattn_kernel, 4, 0, 64, true, true, false, false, 32);
+            return;
+        }
+    }
+#endif
 
     if constexpr (max_cols >= 32) {
         if (Q->ne[1] > 16/ncols2) {
