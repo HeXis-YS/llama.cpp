@@ -1800,9 +1800,33 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
 
     const char * env = getenv("GGML_CUDA_ALLREDUCE");
     if (!env) {
-        // Platform default: Linux uses NCCL, otherwise (generally Windows) internal
+        // Platform default: Linux auto-selects internal on 2-GPU Pascal without P2P, otherwise NCCL; non-Linux uses internal
 #if defined(__linux__)
-        ggml_backend_cuda_comm_init_nccl(ret);
+        bool prefer_internal = false;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        // On 2-GPU Pascal without P2P, internal dual-stream AllReduce avoids NCCL SHM overhead and VRAM.
+        if (ret->dev_ids.size() == 2 && ret->dev_ids[0] != ret->dev_ids[1]) {
+            const ggml_cuda_device_info & info = ggml_cuda_info();
+            const int d0  = ret->dev_ids[0];
+            const int d1  = ret->dev_ids[1];
+            const int cc0 = info.devices[d0].cc;
+            const int cc1 = info.devices[d1].cc;
+            const bool both_pascal = cc0 >= GGML_CUDA_CC_PASCAL && cc0 < GGML_CUDA_CC_VOLTA &&
+                                     cc1 >= GGML_CUDA_CC_PASCAL && cc1 < GGML_CUDA_CC_VOLTA;
+            if (both_pascal) {
+                int p2p_01 = 0;
+                int p2p_10 = 0;
+                CUDA_CHECK(cudaDeviceCanAccessPeer(&p2p_01, d0, d1));
+                CUDA_CHECK(cudaDeviceCanAccessPeer(&p2p_10, d1, d0));
+                prefer_internal = !(p2p_01 && p2p_10);
+            }
+        }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (prefer_internal) {
+            ggml_backend_cuda_comm_init_internal(ret);
+        } else {
+            ggml_backend_cuda_comm_init_nccl(ret);
+        }
 #else
         ggml_backend_cuda_comm_init_internal(ret);
 #endif // defined(__linux__)
