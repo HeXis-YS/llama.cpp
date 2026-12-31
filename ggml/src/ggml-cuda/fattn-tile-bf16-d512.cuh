@@ -429,7 +429,10 @@ static __global__ void flash_attn_tile_bf16_d512(
             }
         }
 
-        __syncthreads();
+        // The next masked tile votes before it overwrites shared memory.
+        if (!maskh && !mask_i32_s) {
+            __syncthreads();
+        }
     }
 
 #pragma unroll
