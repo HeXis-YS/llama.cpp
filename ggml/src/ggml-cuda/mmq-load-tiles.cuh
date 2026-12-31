@@ -541,6 +541,35 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
     const int kbx  = txi / QI8_0;
     const int kqsx = txi % QI8_0;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+    if constexpr (J == 64 && !fallback && !has_fusion) {
+        constexpr int rows = warp_size / (2*MMQ_TILE_NE_K/QI8_0);
+        constexpr uint32_t step_bytes = nwarps * sizeof(block_q8_0);
+        if (uint32_t(stride) <= UINT32_MAX/(rows*step_bytes)) {
+            const uint32_t step = stride * step_bytes;
+            const char * __restrict__ row = (const char *) (ggml_cuda_mmq_x_row<block_q8_0, false>(x, x_gate, kbx0, threadIdx.y, stride) + kbx);
+#pragma unroll
+            for (int i0 = 0; i0 < I; i0 += nwarps) {
+                const int i = i0 + threadIdx.y;
+                const block_q8_0 * bxi = (const block_q8_0 *) row;
+                x_qs[i*(2*MMQ_TILE_NE_K + 1) + txi] = get_int_b2(bxi[0].qs, kqsx);
+                x_qs[i*(2*MMQ_TILE_NE_K + 1) + MMQ_TILE_NE_K + txi] = get_int_b2(bxi[MMQ_TILE_NE_K/QI8_0].qs, kqsx);
+                row += step;
+            }
+            const int kbxd = threadIdx.x % 8;
+            const int first = threadIdx.y*rows + threadIdx.x/8;
+            const char * __restrict__ scales = (const char *) (ggml_cuda_mmq_x_row<block_q8_0, false>(x, x_gate, kbx0, first, stride) + kbxd);
+#pragma unroll
+            for (int i0 = 0; i0 < I; i0 += nwarps*rows) {
+                const int i = i0 + first;
+                x_df[i*8 + i/(QI8_0/2) + kbxd] = ((const block_q8_0 *) scales)->d;
+                scales += rows*step;
+            }
+            return;
+        }
+    }
+#endif
+
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
         int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y*nrows + threadIdx.x/threads_per_row);
