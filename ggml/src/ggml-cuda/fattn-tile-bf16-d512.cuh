@@ -174,7 +174,8 @@ static __global__ void flash_attn_tile_bf16_d512(
 
     const int tx      = threadIdx.x;
     const int ty      = threadIdx.y;
-    const int row     = tx & 15;
+    constexpr bool rs4 = ncols1 == 4 && ncols2 == 8;
+    const int row     = rs4 ? (tx & 3) * 4 + (tx >> 3) : tx & 15;
     const int col_Q_0 = blockIdx.x * ncols1;
 
     const int sequence  = blockIdx.z / (ne02 / ncols2);
@@ -298,32 +299,67 @@ static __global__ void flash_attn_tile_bf16_d512(
         }
         __syncthreads();
 
-        // 2. Reduce each dot across the warp. Both half-warps keep one score per lane.
+        // 2. Scatter four scores to groups of eight lanes during the first two reduction steps.
         float KQ_acc[cpw] = {};
-#pragma unroll 2
-        for (int k = 0; k < nbatch_fa; ++k) {
-            const uint32_t * kv = reinterpret_cast<const uint32_t *>(KV_bf16[k]);
-            float dot[cpw] = {};
+        if constexpr (rs4) {
+#pragma unroll 4
+            for (int k = 0; k < nbatch_fa; k += 4) {
+                float dot[cpw][4] = {};
 #pragma unroll
-            for (int p = 0; p < 8; ++p) {
-                float2 key;
-                if (use_k_eq_v && (p == 0 || p == 4)) {
-                    key = k_eq_v_smem.K_rope_f32[k][(p / 4) * warp_size + tx];
-                } else {
-                    const uint32_t bits = kv[p * warp_size + tx];
-                    key = make_float2(__uint_as_float(bits << 16), __uint_as_float(bits & 0xFFFF0000u));
+                for (int p = 0; p < 8; ++p) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        float2 key;
+                        if (use_k_eq_v && (p == 0 || p == 4)) {
+                            key = k_eq_v_smem.K_rope_f32[k + i][(p / 4) * warp_size + tx];
+                        } else {
+                            const uint32_t bits = reinterpret_cast<const uint32_t *>(KV_bf16[k + i])[p * warp_size + tx];
+                            key = make_float2(__uint_as_float(bits << 16), __uint_as_float(bits & 0xFFFF0000u));
+                        }
+#pragma unroll
+                        for (int j = 0; j < cpw; ++j) {
+                            dot[j][i] = fmaf(key.x, Q_r[j][p].x, dot[j][i]);
+                            dot[j][i] = fmaf(key.y, Q_r[j][p].y, dot[j][i]);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < cpw; ++j) {
+                    const float a = ((tx & 16) ? dot[j][2] : dot[j][0]) + ggml_cuda_shfl_xor((tx & 16) ? dot[j][0] : dot[j][2], 16);
+                    const float b = ((tx & 16) ? dot[j][3] : dot[j][1]) + ggml_cuda_shfl_xor((tx & 16) ? dot[j][1] : dot[j][3], 16);
+                    const float s = ((tx & 8) ? b : a) + ggml_cuda_shfl_xor((tx & 8) ? a : b, 8);
+                    const float score = warp_reduce_sum<8>(s);
+                    if (row / 4 == k / 4) {
+                        KQ_acc[j] = score;
+                    }
+                }
+            }
+        } else {
+#pragma unroll 2
+            for (int k = 0; k < nbatch_fa; ++k) {
+                const uint32_t * kv = reinterpret_cast<const uint32_t *>(KV_bf16[k]);
+                float dot[cpw] = {};
+#pragma unroll
+                for (int p = 0; p < 8; ++p) {
+                    float2 key;
+                    if (use_k_eq_v && (p == 0 || p == 4)) {
+                        key = k_eq_v_smem.K_rope_f32[k][(p / 4) * warp_size + tx];
+                    } else {
+                        const uint32_t bits = kv[p * warp_size + tx];
+                        key = make_float2(__uint_as_float(bits << 16), __uint_as_float(bits & 0xFFFF0000u));
+                    }
+#pragma unroll
+                    for (int jc0 = 0; jc0 < cpw; ++jc0) {
+                        dot[jc0] = fmaf(key.x, Q_r[jc0][p].x, dot[jc0]);
+                        dot[jc0] = fmaf(key.y, Q_r[jc0][p].y, dot[jc0]);
+                    }
                 }
 #pragma unroll
                 for (int jc0 = 0; jc0 < cpw; ++jc0) {
-                    dot[jc0] = fmaf(key.x, Q_r[jc0][p].x, dot[jc0]);
-                    dot[jc0] = fmaf(key.y, Q_r[jc0][p].y, dot[jc0]);
-                }
-            }
-#pragma unroll
-            for (int jc0 = 0; jc0 < cpw; ++jc0) {
-                const float score = warp_reduce_sum<warp_size>(dot[jc0]);
-                if (row == k) {
-                    KQ_acc[jc0] = score;
+                    const float score = warp_reduce_sum<warp_size>(dot[jc0]);
+                    if (row == k) {
+                        KQ_acc[jc0] = score;
+                    }
                 }
             }
         }
@@ -338,7 +374,13 @@ static __global__ void flash_attn_tile_bf16_d512(
             KQ_acc[jc0] = bias[jc0] == -INFINITY ? -INFINITY : KQ_acc[jc0] + bias[jc0];
 
             float KQ_max_new = fmaxf(KQ_max[jc0], KQ_acc[jc0] + FATTN_KQ_MAX_OFFSET);
-            KQ_max_new = warp_reduce_max<16>(KQ_max_new);
+            if constexpr (rs4) {
+                KQ_max_new = fmaxf(KQ_max_new, ggml_cuda_shfl_xor(KQ_max_new, 16));
+                KQ_max_new = fmaxf(KQ_max_new, ggml_cuda_shfl_xor(KQ_max_new, 8));
+                KQ_max_new = warp_reduce_max<4>(KQ_max_new);
+            } else {
+                KQ_max_new = warp_reduce_max<16>(KQ_max_new);
+            }
 
             const float KQ_max_scale = expf(KQ_max[jc0] - KQ_max_new);
             KQ_max[jc0] = KQ_max_new;
@@ -366,7 +408,8 @@ static __global__ void flash_attn_tile_bf16_d512(
             float kq_w[cpw];
 #pragma unroll
             for (int jc0 = 0; jc0 < cpw; ++jc0) {
-                kq_w[jc0] = ggml_cuda_shfl(KQ_reg[jc0], k, warp_size);
+                const int lane = rs4 ? (k >> 2) | ((k & 3) << 3) : k;
+                kq_w[jc0] = ggml_cuda_shfl(KQ_reg[jc0], lane, warp_size);
             }
 
 #pragma unroll
@@ -391,7 +434,14 @@ static __global__ void flash_attn_tile_bf16_d512(
 
 #pragma unroll
     for (int jc0 = 0; jc0 < cpw; ++jc0) {
-        KQ_sum[jc0] = warp_reduce_sum<16>(KQ_sum[jc0]);
+        if constexpr (rs4) {
+            // Preserve the original row reduction order (8, 4, 2, 1). Lane bit 2 selects a duplicate.
+            KQ_sum[jc0] = warp_reduce_sum<4>(KQ_sum[jc0]);
+            KQ_sum[jc0] += ggml_cuda_shfl_xor(KQ_sum[jc0], 16);
+            KQ_sum[jc0] += ggml_cuda_shfl_xor(KQ_sum[jc0], 8);
+        } else {
+            KQ_sum[jc0] = warp_reduce_sum<16>(KQ_sum[jc0]);
+        }
     }
 
     if (sinks_ptr && blockIdx.y == 0) {
